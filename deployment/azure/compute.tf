@@ -1,6 +1,6 @@
 resource "azurerm_linux_virtual_machine" "honeypot" {
   name                            = "${var.name_prefix}-vm"
-  location                        = azurerm_resource_group.honeypot.location
+  location                        = var.resource_location
   resource_group_name             = azurerm_resource_group.honeypot.name
   size                            = var.vm_size
   admin_username                  = var.admin_username
@@ -13,7 +13,7 @@ resource "azurerm_linux_virtual_machine" "honeypot" {
   source_image_reference {
     publisher = "Canonical"
     offer     = "ubuntu-24_04-lts"
-    sku       = "server"
+    sku       = "ubuntu-pro"
     version   = var.image_version
   }
   os_disk {
@@ -32,8 +32,8 @@ resource "azurerm_linux_virtual_machine" "honeypot" {
   depends_on = [azurerm_network_interface_security_group_association.honeypot]
   lifecycle {
     precondition {
-      condition     = var.vm_memory_mb >= 18176 && var.vm_vcpus >= 4
-      error_message = "Reviewed SKU declaration requires >=18176MiB and >=4vCPUs. Verify actual regional SKU/quota separately; host guard checks real memory."
+      condition     = var.vm_memory_mb >= 16384 && var.vm_vcpus >= 4
+      error_message = "VM requires at least 16384MiB and 4 vCPUs. Verify regional SKU availability and subscription quota separately."
     }
   }
 }

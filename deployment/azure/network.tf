@@ -1,7 +1,7 @@
 resource "azurerm_virtual_network" "honeypot" {
   name                = "${var.name_prefix}-vnet"
   address_space       = [var.vnet_cidr]
-  location            = azurerm_resource_group.honeypot.location
+  location            = var.resource_location
   resource_group_name = azurerm_resource_group.honeypot.name
   tags                = local.tags
 }
@@ -13,7 +13,7 @@ resource "azurerm_subnet" "honeypot" {
 }
 resource "azurerm_public_ip" "honeypot" {
   name                = var.public_ip_name
-  location            = azurerm_resource_group.honeypot.location
+  location            = var.resource_location
   resource_group_name = azurerm_resource_group.honeypot.name
   allocation_method   = "Static"
   sku                 = "Standard"
@@ -22,7 +22,7 @@ resource "azurerm_public_ip" "honeypot" {
 }
 resource "azurerm_network_interface" "honeypot" {
   name                = "${var.name_prefix}-nic"
-  location            = azurerm_resource_group.honeypot.location
+  location            = var.resource_location
   resource_group_name = azurerm_resource_group.honeypot.name
   ip_configuration {
     name                          = "primary"

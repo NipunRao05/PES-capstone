@@ -8,7 +8,9 @@ variable "resource_group_name" {
   type = string
 }
 variable "location" {
-  type = string
+  type        = string
+  default = "southindia"
+  description = "Azure region for VM, networking and storage resources."
 }
 variable "name_prefix" {
   type = string
@@ -19,15 +21,15 @@ variable "name_prefix" {
 }
 variable "vm_size" {
   type        = string
-  description = "Choose a subscription-available x86_64 SCSI SKU with >=18176MiB and >=4vCPUs; E4as_v5 is the reviewed candidate. No implicit SKU."
+  description = "Azure VM SKU verified for the selected region and subscription."
 }
 variable "vm_memory_mb" {
   type        = number
-  description = "Actual advertised SKU memory from az vm list-skus; declaration only, verified again on real host."
+  description = "Advertised SKU memory in MiB; verify against actual host memory."
 }
 variable "vm_vcpus" {
   type        = number
-  description = "Actual advertised SKU vCPUs; verify Student family quota separately."
+  description = "Advertised SKU vCPU count; verify Student family quota separately."
 }
 variable "admin_username" {
   type = string
@@ -43,6 +45,12 @@ variable "admin_source_cidr" {
     error_message = "One explicit IPv4 administrator CIDR /24 through /32 is required; never /0."
   }
 }
+
+variable "resource_location" {
+  type        = string
+  description = "Azure region for VM, networking and storage resources."
+}
+
 variable "ssh_public_key" {
   type        = string
   description = "OpenSSH public key only; never a private key."

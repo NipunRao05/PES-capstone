@@ -48,3 +48,6 @@ deployment/releases/
 crash.log
 crash.*.log
 !*.tfvars.example
+
+# Terraform backup and crash files
+*.tfstate.backup
