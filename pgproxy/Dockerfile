@@ -14,7 +14,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 
 # ── Runtime image ─────────────────────────────────────────────────────────────
 FROM alpine:3.23@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63
-RUN apk add --no-cache iptables=1.8.11-r1 iproute2=6.17.0-r0 util-linux=2.41.6-r1 ca-certificates=20261020-r0 tzdata=2026e-r0 wget=1.25.0-r2
+RUN apk add --no-cache iptables=1.8.11-r1 iproute2=6.17.0-r0 util-linux=2.41.6-r1 ca-certificates=20261020-r0 tzdata=2026f-r0 wget=1.25.0-r2
 WORKDIR /app
 COPY --from=builder /app/pgproxy .
 EXPOSE 5432 9090

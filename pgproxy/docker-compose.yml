@@ -71,7 +71,7 @@ services:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "127.0.0.1:5432:5432"   # proxy impersonates PostgreSQL default port
+      - "0.0.0.0:5432:5432"   # proxy impersonates PostgreSQL default port
       - "127.0.0.1:9090:9090"   # metrics
     environment:
       PROXY_LISTEN_ADDR: "0.0.0.0:5432"

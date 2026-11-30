@@ -74,7 +74,7 @@ services:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "127.0.0.1:3306:3306"   # proxy impersonates MySQL default port
+      - "0.0.0.0:3306:3306"   # proxy impersonates MySQL default port
       - "127.0.0.1:9091:9091"   # metrics
     environment:
       PROXY_LISTEN_ADDR: "0.0.0.0:3306"

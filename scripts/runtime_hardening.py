@@ -86,6 +86,13 @@ def apply(model,flags,research):
         elif name in {'pgproxy','mysqlproxy'}:
             allowed={'5432','15432'} if name=='pgproxy' else {'3306','13306'}
             s['ports']=[binding for binding in s.get('ports',[]) if str(binding).split(':')[-1] in allowed]
+            public_port = '5432' if name == 'pgproxy' else '3306'
+            s['ports'] = [
+                str(binding).replace('127.0.0.1:', '0.0.0.0:', 1)
+                if str(binding).rsplit(':', 1)[-1] == public_port
+                else binding
+                for binding in s['ports']
+            ]
         if name in python_services or name in {'scaling-agent','json-exporter','operator-gateway','pgproxy','mysqlproxy'}:
             s.update(read_only=True,cap_drop=['ALL'])
             s['tmpfs']=['/tmp:rw,noexec,nosuid,size=64m']
