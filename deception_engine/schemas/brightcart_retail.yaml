@@ -1,0 +1,99 @@
+schema: brightcart_retail
+world_id: brightcart_retail_v1
+world_version: 1
+fixture_seed: 20261130
+server_personas:
+  postgres: '16.15'
+  mysql: '8.0.46'
+organization:
+  name: Brightcart Retail
+  email_domain: example.invalid
+  hostname: brightcart-db-01
+  environment: retail-operations
+  reference_date: '2026-11-30T12:00:00+05:30'
+  temporal_semantics: immutable_historical_snapshot
+settings:
+  database_name: brightcart_prod
+  charset: utf8mb4
+  currency: INR
+tables:
+  customers:
+    exposure_depth: 1
+    row_count: 600
+    columns:
+      - {name: customer_id, type: pk_int}
+      - {name: first_name, type: first_name, character_maximum_length: 60}
+      - {name: last_name, type: last_name, character_maximum_length: 60}
+      - {name: email, type: email, character_maximum_length: 160}
+      - {name: phone, type: phone, character_maximum_length: 24, nullable: true}
+      - {name: city, type: city, character_maximum_length: 60}
+      - {name: state, type: state, character_maximum_length: 60}
+      - {name: postal_code, type: sentence, character_maximum_length: 12}
+      - {name: joined_at, type: past_datetime}
+      - {name: status, type: sentence, character_maximum_length: 16}
+  products:
+    exposure_depth: 1
+    row_count: 120
+    columns:
+      - {name: product_id, type: pk_int}
+      - {name: sku, type: sentence, character_maximum_length: 20}
+      - {name: product_name, type: sentence, character_maximum_length: 120}
+      - {name: category, type: sentence, character_maximum_length: 50}
+      - {name: unit_price, type: money, numeric_precision: 12, numeric_scale: 2}
+      - {name: stock_qty, type: int_range}
+      - {name: is_active, type: bool}
+  orders:
+    exposure_depth: 1
+    row_count: 1800
+    columns:
+      - {name: order_id, type: pk_int}
+      - {name: customer_id, type: fk, ref: customers.customer_id}
+      - {name: placed_at, type: past_datetime}
+      - {name: status, type: sentence, character_maximum_length: 20}
+      - {name: subtotal, type: money, numeric_precision: 12, numeric_scale: 2}
+      - {name: discount_amount, type: money, numeric_precision: 12, numeric_scale: 2}
+      - {name: shipping_fee, type: money, numeric_precision: 12, numeric_scale: 2}
+      - {name: tax_amount, type: money, numeric_precision: 12, numeric_scale: 2}
+      - {name: total_amount, type: money, numeric_precision: 12, numeric_scale: 2}
+  order_items:
+    exposure_depth: 1
+    row_count: 3900
+    columns:
+      - {name: item_id, type: pk_int}
+      - {name: order_id, type: fk, ref: orders.order_id}
+      - {name: product_id, type: fk, ref: products.product_id}
+      - {name: quantity, type: int_range}
+      - {name: unit_price, type: money, numeric_precision: 12, numeric_scale: 2}
+      - {name: line_total, type: money, numeric_precision: 12, numeric_scale: 2}
+  payments:
+    exposure_depth: 1
+    row_count: 1350
+    columns:
+      - {name: payment_id, type: pk_int}
+      - {name: order_id, type: fk, ref: orders.order_id}
+      - {name: method, type: sentence, character_maximum_length: 20}
+      - {name: amount, type: money, numeric_precision: 12, numeric_scale: 2}
+      - {name: status, type: sentence, character_maximum_length: 20}
+      - {name: reference, type: sentence, character_maximum_length: 40}
+      - {name: paid_at, type: past_datetime}
+  shipments:
+    exposure_depth: 1
+    row_count: 1100
+    columns:
+      - {name: shipment_id, type: pk_int}
+      - {name: order_id, type: fk, ref: orders.order_id}
+      - {name: carrier, type: sentence, character_maximum_length: 35}
+      - {name: tracking_ref, type: sentence, character_maximum_length: 40}
+      - {name: status, type: sentence, character_maximum_length: 20}
+      - {name: shipped_at, type: past_datetime}
+      - {name: delivered_at, type: past_datetime, nullable: true}
+  backup_history:
+    exposure_depth: 1
+    row_count: 45
+    columns:
+      - {name: backup_id, type: pk_int}
+      - {name: job_type, type: sentence, character_maximum_length: 20}
+      - {name: status, type: sentence, character_maximum_length: 20}
+      - {name: started_at, type: past_datetime}
+      - {name: finished_at, type: past_datetime, nullable: true}
+      - {name: storage_hint, type: sentence, character_maximum_length: 120}

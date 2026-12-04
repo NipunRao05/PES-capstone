@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ func TestQueryOutcomeMetadata(t *testing.T) {
 	cases := []struct {
 		name, sql, mode, authority, code, state, strategy, profile string
 		success, trap, unavailable, policy, rowError               bool
+		effect                                                     string
 	}{
 		{name: "backend_success", sql: "SELECT 1", mode: "passthrough", authority: "backend", success: true},
 		{name: "backend_error", sql: "SELECT 1", mode: "passthrough", authority: "backend", code: "mysql_1146", state: "42S02"},
@@ -32,6 +34,12 @@ func TestQueryOutcomeMetadata(t *testing.T) {
 		{name: "unavailable_fallback", sql: "SELECT 1", authority: "backend", success: true, unavailable: true},
 		{name: "unsafe_engine_failure", sql: "SELECT LOAD_FILE('never-read') FROM ordinary", authority: "policy", code: "mysql_1142", state: "42000", unavailable: true},
 		{name: "policy_block", sql: "SELECT 1", authority: "policy", code: "mysql_1045", state: "28000", policy: true},
+		{name: "synthetic_drop", sql: "DROP TABLE customers", mode: "fake", authority: "deception", effect: "relation_dropped", success: true},
+		{name: "reader_count", sql: "SELECT COUNT(*) FROM customers", mode: "fake", authority: "deception", success: true},
+		{name: "empty_catalog", sql: "SHOW TABLES", mode: "fake", authority: "deception", success: true},
+		{name: "note_write", sql: "INSERT INTO RECOVER_YOUR_DATA (message) VALUES ('MiXeD   fixture')", mode: "fake", authority: "deception", effect: "row_inserted", success: true},
+		{name: "duplicate_create", sql: "CREATE TABLE RECOVER_YOUR_DATA (message TEXT)", mode: "block", authority: "deception", code: "mysql_1050", state: "42S01"},
+		{name: "catalog_engine_unavailable", sql: "DROP TABLE customers", unavailable: true, authority: "policy", code: "mysql_1142", state: "42000"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -44,10 +52,32 @@ func TestQueryOutcomeMetadata(t *testing.T) {
 				if tc.name == "deception_default_error" {
 					code, state = 0, ""
 				}
-				json.NewEncoder(w).Encode(map[string]interface{}{
+				var request deceptionDecisionRequest
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.QueryRaw != tc.sql {
+					t.Errorf("engine request lost the client statement: %v", err)
+				}
+				if tc.name == "duplicate_create" {
+					code = 1050
+				}
+				decision := map[string]interface{}{
 					"mode": tc.mode, "columns": []string{"id"}, "rows": []map[string]interface{}{{"id": 1}},
 					"strategy_id": tc.strategy, "profile": tc.profile, "is_trap": tc.trap, "error_code": code, "sqlstate": state,
-				})
+				}
+				switch tc.name {
+				case "synthetic_drop", "note_write":
+					decision["columns"], decision["rows"] = nil, nil
+					decision["simulated_effect"], decision["source_table"] = tc.effect, request.Table
+					if tc.name == "note_write" {
+						decision["affected_rows"] = 1
+					} else {
+						decision["affected_rows"], decision["pre_drop_logical_row_count"] = 0, 37
+					}
+				case "reader_count":
+					decision["columns"], decision["rows"], decision["count"] = nil, nil, 37
+				case "empty_catalog":
+					decision["rows"] = nil
+				}
+				json.NewEncoder(w).Encode(decision)
 			}))
 			defer srv.Close()
 			t.Setenv("DECEPTION_ENGINE_URL", srv.URL)
@@ -91,6 +121,7 @@ func TestQueryOutcomeMetadata(t *testing.T) {
 				t.Fatal(err)
 			}
 			wireCode, wireState := "", ""
+			wireAffected, wireRows := -1, 0
 			eofCount := 0
 			for {
 				p, err := peer.readPacket(client)
@@ -102,6 +133,11 @@ func TestQueryOutcomeMetadata(t *testing.T) {
 					break
 				}
 				if p[0] == packetOK {
+					n, _, err := readLenEnc(p, 1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					wireAffected = int(n)
 					break
 				}
 				if p[0] == packetEOF && len(p) < 9 {
@@ -109,10 +145,34 @@ func TestQueryOutcomeMetadata(t *testing.T) {
 					if eofCount == 2 {
 						break
 					}
+				} else if eofCount == 1 {
+					wireRows++
 				}
 			}
 			select {
 			case event := <-in.Events():
+				if tc.effect != event.SimulatedEffect {
+					t.Fatalf("unexpected simulated effect %q", event.SimulatedEffect)
+				}
+				switch tc.name {
+				case "synthetic_drop", "note_write":
+					if event.ClientVisibleResult != "ok" || event.RowsAffected == nil || *event.RowsAffected != wireAffected || event.ResultRowsSent != nil || event.TouchedRelation == "" {
+						t.Fatalf("OK packet/evidence mismatch: %+v", event.WireResult)
+					}
+					if tc.name == "synthetic_drop" && (wireAffected != 0 || event.PreDropLogicalRowCount == nil || *event.PreDropLogicalRowCount != 37) {
+						t.Fatalf("incorrect drop counts: %+v", event.WireResult)
+					}
+					if tc.name == "note_write" && (wireAffected != 1 || strings.Contains(event.QueryRaw, "MiXeD") || event.FixtureContact != "") {
+						t.Fatal("incorrect inserted count, unredacted value, or invented fixture contact")
+					}
+				case "reader_count", "empty_catalog":
+					if event.ClientVisibleResult != "result_set" || event.ResultRowsSent == nil || *event.ResultRowsSent != wireRows || event.RowsAffected != nil {
+						t.Fatalf("result set/evidence mismatch: %+v", event.WireResult)
+					}
+					if tc.name == "reader_count" && wireRows != 1 || tc.name == "empty_catalog" && wireRows != 0 {
+						t.Fatalf("unexpected row packets %d", wireRows)
+					}
+				}
 				if !event.OutcomeVerified || event.Success != tc.success || event.Authority != tc.authority || event.ErrorCode != tc.code || event.ErrorCode != wireCode || event.SQLState != tc.state || event.SQLState != wireState || event.StrategyID != tc.strategy || event.DeceptionProfile != tc.profile || event.IsTrap != tc.trap {
 					t.Fatalf("wrong event: %+v; wire=%s/%s", event, wireCode, wireState)
 				}

@@ -499,6 +499,9 @@ func (h *Handler) relayClientHandshake(serverCaps uint32, authPlugin string, aut
 		}
 	}
 
+	if strings.EqualFold(database, visibleDatabase()) {
+		database = visibleDatabase()
+	}
 	if h.virtual {
 		_ = h.backendConn.Close()
 		h.principalAuthToken = authToken
@@ -506,12 +509,20 @@ func (h *Handler) relayClientHandshake(serverCaps uint32, authPlugin string, aut
 		return username, database, clientCaps, nil
 	}
 	if database == "" {
-		database = "testdb"
+		database = visibleDatabase()
 	}
 	h.sess = session.New(h.clientConn.RemoteAddr().String())
 	h.sess.SetAuth(username, database, clientCaps, serverCaps)
 	if err := h.containHandshake(raw, username, database, clientCaps, authData, authToken); err != nil {
-		_ = h.sendMySQLDeceptionError(1045, "28000", "Access denied")
+		if errors.Is(err, errFrontendAuthRejected) && h.pub != nil {
+			h.pub.EmitAuth(publisher.AuthEvent{
+				Context: h.evidenceContext(), EventType: "auth", SessionID: h.sess.ID,
+				Timestamp: time.Now().UTC().Format(time.RFC3339Nano), ClientIP: h.sess.ClientIP,
+				Username: username, Database: database, AuthMethod: h.authMethod, Success: false,
+				FailReason: "Access denied",
+			})
+		}
+		_ = h.sendPacket(h.clientConn, shaper.BuildErrPacket(1045, "28000", "Access denied"), 2)
 		return "", "", 0, err
 	}
 
@@ -539,7 +550,7 @@ const capClientConnectWithDB uint32 = 1 << 3
 func (h *Handler) relayAuthResult() error {
 	pkt, err := h.readPacket(h.backendConn)
 	if err != nil || len(pkt) == 0 || pkt[0] != packetOK {
-		_ = h.sendMySQLDeceptionError(1045, "28000", "Access denied")
+		_ = h.sendPacket(h.clientConn, shaper.BuildErrPacket(1045, "28000", "Access denied"), 2)
 		return fmt.Errorf("authentication failed")
 	}
 	return h.sendPacket(h.clientConn, pkt, 2)
@@ -623,13 +634,10 @@ func (h *Handler) commandLoop(ctx context.Context) error {
 		case comQuery:
 			h.beginQuery()
 			sql := cleanMySQLQueryPayload(payload)
-			normalized := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sql), ";")))
-			if normalized == "use testdb" || normalized == "use `testdb`" {
-				status := h.deceptionStatus()
-				if err := h.sendPacket(h.clientConn, []byte{0, 0, 0, byte(status), byte(status >> 8), 0, 0}, 1); err != nil {
+			if used, err := h.handleUse(sql); used {
+				if err != nil {
 					return err
 				}
-				h.emitTextQueryOutcome(sql, interceptor.QueryOutcome{Verified: true, Success: true, Authority: "policy", TransactionState: h.mysqlTransactionState()})
 				continue
 			}
 
@@ -677,7 +685,8 @@ func (h *Handler) commandLoop(ctx context.Context) error {
 					"rows", len(dec.Rows),
 					"query_bytes", len(sql),
 				)
-				if err := h.sendMySQLDeceptionResult(dec); err != nil {
+				wire, err := h.sendMySQLDeceptionResult(dec)
+				if err != nil {
 					return fmt.Errorf("send deception-engine fake result: %w", err)
 				}
 				success := strings.EqualFold(dec.Mode, "fake")
@@ -687,7 +696,8 @@ func (h *Handler) commandLoop(ctx context.Context) error {
 					errorCode, sqlState = fmt.Sprintf("mysql_%d", code), state
 				}
 				h.emitTextQueryOutcome(sql, interceptor.QueryOutcome{
-					Verified: true, Success: success, Authority: "deception",
+					WireResult: wire,
+					Verified:   true, Success: success, Authority: "deception",
 					TransactionState: h.mysqlTransactionState(), ErrorCode: errorCode, SQLState: sqlState,
 					StrategyID: dec.StrategyID, DeceptionProfile: dec.Profile, IsTrap: dec.IsTrap,
 				})
@@ -717,16 +727,9 @@ func (h *Handler) commandLoop(ctx context.Context) error {
 			h.emitTextQueryOutcome(sql, h.lastQueryOutcome)
 
 		case comInitDB:
-			if string(payload) != "testdb" {
-				if err := h.sendMySQLDeceptionError(1049, "42000", "Unknown database"); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := h.forwardAndDrain(ctx, cmdPkt, shapeCtx, false); err != nil {
+			if _, err := h.selectVisibleDatabase(string(payload)); err != nil {
 				return err
 			}
-			h.sess.SetDatabase("testdb")
 
 		case comChangeUser:
 			if end := indexByte(payload, 0); end >= 0 && principal.Reserved(string(payload[:end])) {
@@ -1127,7 +1130,45 @@ func (h *Handler) drainResponse(ctx context.Context, sc *shaper.ShapeContext, is
 	}
 }
 
+// Database selection is local: the restricted backend already selected its fixed database.
+func (h *Handler) selectVisibleDatabase(database string) (bool, error) {
+	if !strings.EqualFold(database, visibleDatabase()) {
+		return false, h.sendMySQLDeceptionError(1049, "42000", "Unknown database")
+	}
+	if err := h.sendMySQLDeceptionOK(0); err != nil {
+		return false, err
+	}
+	h.sess.SetDatabase(visibleDatabase())
+	return true, nil
+}
+
+func (h *Handler) handleUse(sql string) (bool, error) {
+	fields := strings.Fields(strings.TrimSuffix(strings.TrimSpace(sql), ";"))
+	if len(fields) == 0 || !strings.EqualFold(fields[0], "USE") {
+		return false, nil
+	}
+	database := ""
+	if len(fields) == 2 {
+		database = fields[1]
+		if len(database) >= 2 && database[0] == '`' && database[len(database)-1] == '`' {
+			database = database[1 : len(database)-1]
+		}
+	}
+	success, err := h.selectVisibleDatabase(database)
+	if err == nil {
+		outcome := interceptor.QueryOutcome{Verified: true, Success: success, Authority: "policy", TransactionState: h.mysqlTransactionState()}
+		if !success {
+			outcome.ErrorCode, outcome.SQLState = "mysql_1049", "42000"
+		}
+		h.emitTextQueryOutcome(sql, outcome)
+	}
+	return true, err
+}
+
 func (h *Handler) emitTextQueryOutcome(sql string, outcome interceptor.QueryOutcome) {
+	if outcome.Verified && !outcome.Success {
+		outcome.ClientVisibleResult = "error"
+	}
 	outcome.QueryCorrelation = h.queryCorrelation
 	if h.intercept != nil && h.sess != nil {
 		h.intercept.InterceptTextQueryOutcome(h.sess, sql, outcome)
@@ -1298,7 +1339,7 @@ func (h *Handler) sendMySQLTrapRows() error {
 	seq++
 
 	for _, col := range columns {
-		pkt := buildMySQLColumnDefinition(col)
+		pkt := buildMySQLColumnDefinition(col, visibleDatabase(), "api_keys_backup")
 		if err := h.sendPacket(h.clientConn, pkt, seq); err != nil {
 			return err
 		}
@@ -1339,15 +1380,15 @@ type mysqlTrapColumn struct {
 	Length  uint32
 }
 
-func buildMySQLColumnDefinition(col mysqlTrapColumn) []byte {
+func buildMySQLColumnDefinition(col mysqlTrapColumn, schema, table string) []byte {
 	var pkt []byte
-	pkt = append(pkt, writeLenEncString("def")...)             // catalog
-	pkt = append(pkt, writeLenEncString("")...)                // schema
-	pkt = append(pkt, writeLenEncString("api_keys_backup")...) // table
-	pkt = append(pkt, writeLenEncString("api_keys_backup")...) // org_table
-	pkt = append(pkt, writeLenEncString(col.Name)...)          // name
-	pkt = append(pkt, writeLenEncString(col.Name)...)          // org_name
-	pkt = append(pkt, 0x0c)                                    // fixed-length fields length
+	pkt = append(pkt, writeLenEncString("def")...)    // catalog
+	pkt = append(pkt, writeLenEncString(schema)...)   // schema
+	pkt = append(pkt, writeLenEncString(table)...)    // table
+	pkt = append(pkt, writeLenEncString(table)...)    // org_table
+	pkt = append(pkt, writeLenEncString(col.Name)...) // name
+	pkt = append(pkt, writeLenEncString(col.Name)...) // org_name
+	pkt = append(pkt, 0x0c)                           // fixed-length fields length
 
 	fixed := make([]byte, 12)
 	binary.LittleEndian.PutUint16(fixed[0:2], col.Charset)
@@ -1486,8 +1527,10 @@ func (h *Handler) sendPacket(conn net.Conn, payload []byte, seq byte) error {
 		buf := make([]byte, 4+length)
 		copy(buf[:4], h.hdrBuf[:])
 		copy(buf[4:], chunk)
-		if _, err := conn.Write(buf); err != nil {
+		if written, err := conn.Write(buf); err != nil {
 			return err
+		} else if written != len(buf) {
+			return io.ErrShortWrite
 		}
 		seq++
 		payload = payload[length:]
@@ -1829,6 +1872,7 @@ type deceptionDecisionRequest struct {
 	TransactionState string  `json:"transaction_state"`
 	SessionID        string  `json:"session_id"`
 	QueryNormalized  string  `json:"query_normalized"`
+	QueryRaw         string  `json:"query_raw"`
 	Fingerprint      string  `json:"fingerprint"`
 	EventType        string  `json:"event_type"`
 	Phase            string  `json:"phase"`
@@ -1841,23 +1885,27 @@ type deceptionDecisionRequest struct {
 }
 
 type deceptionDecisionResponse struct {
-	Correlation  *interceptor.QueryCorrelation `json:"_correlation,omitempty"`
-	Mode         string                        `json:"mode"`
-	Rows         []map[string]interface{}      `json:"rows"`
-	Count        *int                          `json:"count"`
-	AffectedRows *int                          `json:"affected_rows"`
-	Columns      []string                      `json:"columns"`
-	ColumnTypes  []string                      `json:"column_types"`
-	Tables       []string                      `json:"tables"`
-	Databases    []string                      `json:"databases"`
-	LatencyMS    int                           `json:"latency_ms"`
-	ErrorMsg     string                        `json:"error_msg"`
-	ErrorCode    int                           `json:"error_code"`
-	SQLState     string                        `json:"sqlstate"`
-	Profile      string                        `json:"profile"`
-	StrategyID   string                        `json:"strategy_id"`
-	Explanation  string                        `json:"explanation"`
-	IsTrap       bool                          `json:"is_trap"`
+	Correlation            *interceptor.QueryCorrelation `json:"_correlation,omitempty"`
+	Mode                   string                        `json:"mode"`
+	Rows                   []map[string]interface{}      `json:"rows"`
+	Count                  *int                          `json:"count"`
+	AffectedRows           *int                          `json:"affected_rows"`
+	SimulatedEffect        string                        `json:"simulated_effect"`
+	PreDropLogicalRowCount *int                          `json:"pre_drop_logical_row_count"`
+	FixtureContact         string                        `json:"fixture_contact"`
+	Columns                []string                      `json:"columns"`
+	ColumnTypes            []string                      `json:"column_types"`
+	SourceTable            string                        `json:"source_table"`
+	Tables                 []string                      `json:"tables"`
+	Databases              []string                      `json:"databases"`
+	LatencyMS              int                           `json:"latency_ms"`
+	ErrorMsg               string                        `json:"error_msg"`
+	ErrorCode              int                           `json:"error_code"`
+	SQLState               string                        `json:"sqlstate"`
+	Profile                string                        `json:"profile"`
+	StrategyID             string                        `json:"strategy_id"`
+	Explanation            string                        `json:"explanation"`
+	IsTrap                 bool                          `json:"is_trap"`
 }
 
 func (h *Handler) deceptionBreakerOpen() (bool, time.Time) {
@@ -1933,6 +1981,7 @@ func (h *Handler) decideWithDeceptionEngine(ctx context.Context, sql, protocol s
 		TransactionState: h.deceptionTransactionState(),
 		SessionID:        safeSessionID(h),
 		QueryNormalized:  normalized,
+		QueryRaw:         sql,
 		Fingerprint:      deceptionFingerprint(normalized),
 		EventType:        "query",
 		Phase:            inferDeceptionPhase(normalized),
@@ -2002,22 +2051,39 @@ func (h *Handler) decideWithDeceptionEngine(ctx context.Context, sql, protocol s
 	}
 
 	normalizeDecisionShape(&dec, protocol)
-	if len(dec.Columns) == 0 && !isDeceptionMutationSQL(normalized) {
-		return nil, false
+	if len(dec.Columns) == 0 {
+		if dec.AffectedRows == nil || *dec.AffectedRows < 0 || !(isDeceptionMutationSQL(normalized) || isCatalogDDL(normalized)) {
+			return nil, false
+		}
 	}
 
 	return &dec, true
 }
 
-func (h *Handler) sendMySQLDeceptionResult(dec *deceptionDecisionResponse) error {
+func (h *Handler) sendMySQLDeceptionResult(dec *deceptionDecisionResponse) (interceptor.WireResult, error) {
+	wire := interceptor.WireResult{TouchedRelation: dec.SourceTable}
 	if dec.LatencyMS > 0 {
 		time.Sleep(time.Duration(dec.LatencyMS) * time.Millisecond)
 	}
 	if strings.EqualFold(dec.Mode, "block") {
-		return h.sendMySQLDeceptionError(dec.ErrorCode, dec.SQLState, dec.ErrorMsg)
+		wire.ClientVisibleResult = "error"
+		return wire, h.sendMySQLDeceptionError(dec.ErrorCode, dec.SQLState, dec.ErrorMsg)
 	}
 	if len(dec.Columns) == 0 && dec.AffectedRows != nil {
-		return h.sendMySQLDeceptionOK(*dec.AffectedRows)
+		affected := max(0, *dec.AffectedRows)
+		wire.ClientVisibleResult = "ok"
+		wire.RowsAffected = &affected
+		switch dec.SimulatedEffect {
+		case "relation_dropped":
+			wire.SimulatedEffect = dec.SimulatedEffect
+			wire.PreDropLogicalRowCount = dec.PreDropLogicalRowCount
+		case "relation_created", "row_inserted":
+			wire.SimulatedEffect = dec.SimulatedEffect
+		}
+		if wire.SimulatedEffect == "row_inserted" && dec.FixtureContact == "recover@example.invalid" {
+			wire.FixtureContact = dec.FixtureContact
+		}
+		return wire, h.sendMySQLDeceptionOK(affected)
 	}
 
 	rows := decisionRowsAsMySQLBytes(dec)
@@ -2031,42 +2097,50 @@ func (h *Handler) sendMySQLDeceptionResult(dec *deceptionDecisionResponse) error
 
 	// Result-set header: column count.
 	if err := h.sendPacket(h.clientConn, writeLenEncInt(uint64(len(columns))), seq); err != nil {
-		return err
+		return wire, err
 	}
 	seq++
 
 	// Column definitions. These must be full MySQL ColumnDefinition41 packets;
 	// sending only the raw column name causes ERROR 2027: Malformed packet.
+	schema := ""
+	if dec.SourceTable != "" {
+		schema = visibleDatabase()
+	}
 	for _, col := range columns {
-		if err := h.sendPacket(h.clientConn, buildMySQLColumnDefinition(col), seq); err != nil {
-			return err
+		if err := h.sendPacket(h.clientConn, buildMySQLColumnDefinition(col, schema, dec.SourceTable), seq); err != nil {
+			return wire, err
 		}
 		seq++
 	}
 
 	// EOF after column definitions.
 	if err := h.sendPacket(h.clientConn, h.deceptionEOFPacket(), seq); err != nil {
-		return err
+		return wire, err
 	}
 	seq++
 
 	// Text rows.
+	rowsSent := 0
 	for _, row := range rows {
 		if err := h.sendPacket(h.clientConn, buildMySQLNullableTextRow(row), seq); err != nil {
-			return err
+			return wire, err
 		}
+		rowsSent++
 		seq++
 	}
 
 	// EOF after rows.
 	if err := h.sendPacket(h.clientConn, h.deceptionEOFPacket(), seq); err != nil {
-		return err
+		return wire, err
 	}
 
 	if h.sess != nil {
 		h.sess.IncrBytesOut(1)
 	}
-	return nil
+	wire.ClientVisibleResult = "result_set"
+	wire.ResultRowsSent = &rowsSent
+	return wire, nil
 }
 
 func (h *Handler) sendMySQLDeceptionOK(affectedRows int) error {
@@ -2255,6 +2329,9 @@ func buildMySQLNullableTextRow(values [][]byte) []byte {
 func shouldConsultDeceptionEngine(sql string) bool {
 	q := normalizeDeceptionSQL(sql)
 
+	if isCatalogDDL(q) {
+		return true
+	}
 	if strings.HasPrefix(q, "show ") {
 		return true
 	}
@@ -2277,6 +2354,10 @@ func shouldConsultDeceptionEngine(sql string) bool {
 		return true
 	}
 	return false
+}
+
+func isCatalogDDL(normalized string) bool {
+	return strings.HasPrefix(normalized, "drop table ") || strings.HasPrefix(normalized, "create table ")
 }
 
 func normalizeDeceptionSQL(sql string) string {
@@ -2344,9 +2425,13 @@ func inferDeceptionRisk(normalized string) float64 {
 	return 0.0
 }
 
+const mysqlRelationIdentifier = "(?:[a-z_][a-z0-9_$]*|`[a-z_][a-z0-9_$]*`)"
+
+var mysqlQualifiedRelation = regexp.MustCompile(`(?i)\b(?:from|join|update|into)\s+(?:` + mysqlRelationIdentifier + `\s*\.\s*)?(` + mysqlRelationIdentifier + `)`)
+
 func extractDeceptionTableName(sql string) string {
-	if match := regexp.MustCompile(`(?i)\b(?:from|join|update|into)\s+(?:[a-z_][a-z0-9_$]*\.)?([a-z_][a-z0-9_$]*)`).FindStringSubmatch(sql); len(match) == 2 {
-		return strings.ToLower(match[1])
+	if match := mysqlQualifiedRelation.FindStringSubmatch(sql); len(match) == 2 {
+		return strings.ToLower(strings.Trim(match[1], "`"))
 	}
 	tokens := sqlRelationTokensForDeception(sql)
 	for i, tok := range tokens {

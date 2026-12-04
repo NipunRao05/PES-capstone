@@ -81,11 +81,22 @@ def test_backup_validation_refuses_links_and_missing_manifest(tmp_path):
     with pytest.raises(ValueError):validate(target)
 
 
-def test_gate_complete_fixture_and_missing_proof_tampering(tmp_path):
-    from datetime import datetime,timezone
+def test_gate_complete_fixture_and_missing_proof_tampering(tmp_path, monkeypatch):
+    from datetime import datetime,timezone,timedelta
     import hashlib
+    import configuration
+    import deployment_guard
+    import deployment_manifest
+
     common={'status':'PASS','deployment_id':'fixture-only','checked_at':datetime.now(timezone.utc).isoformat()}
-    manifest='f'*64
+    digest = deployment_manifest.digest
+    source = {'fixture.py': 'a' * 64}
+    launch = {'deployment_id': 'fixture-only', 'run_id': 'test-run', 'git_commit': 'b' * 40,
+              'source_digest': digest(source), 'images': {}, 'image_inventory_status': 'NOT_CAPTURED',
+              'resolved_nonsecret_configuration': {'compose': {'services': {
+                  'pgproxy': {'ports': ['127.0.0.1:5432:5432']},
+              }}}}
+    manifest = digest(launch)
     artifacts={}
     for name in ('runtime','isolation','containment','postgres','mysql','export','recovery'):
         path=tmp_path/(name+'.txt');path.write_text('engineering-test-fixture')
@@ -103,7 +114,31 @@ def test_gate_complete_fixture_and_missing_proof_tampering(tmp_path):
             'checks':[{'port':p,'reachable':p==22 and name=='admin','passed':True} for p in ports]}
     paths={name:tmp_path/(name+'.json') for name in rows}
     for name,row in rows.items():paths[name].write_text(json.dumps(row))
-    assert gate(paths,'fixture-only')['status']=='PASS'
+    receipt = gate(paths, 'fixture-only')
+    assert receipt['status'] == 'PASS'
+    receipt_path = tmp_path/'gate-result.json'
+    receipt_path.write_text(json.dumps(receipt))
+    (tmp_path/'manifests').mkdir()
+    images = {'pgproxy': 'fixture-image'}
+    archived = {**launch, 'manifest_id': manifest, 'images': images,
+                'image_inventory_status': 'OBSERVED_AFTER_STARTUP', 'image_inventory_digest': digest(images)}
+    (tmp_path/'manifests'/(manifest+'.json')).write_text(json.dumps(archived))
+    monkeypatch.setattr(configuration, 'RUNTIME', tmp_path)
+    monkeypatch.setattr(deployment_guard, 'private_file', lambda path: path)
+    monkeypatch.setattr(deployment_manifest, 'source_identity', lambda root: ('b' * 40, source))
+    settings = {'HONEYPOT_DEPLOYMENT_MODE': 'true', 'HONEYPOT_DEPLOYMENT_ID': 'fixture-only',
+                'HONEYPOT_RUN_ID': 'test-run'}
+    deployment_guard.require_public_gate(settings, receipt_path)
+    with pytest.raises(configuration.ConfigError, match='Public gate refused'):
+        deployment_guard.require_public_gate({**settings, 'HONEYPOT_RUN_ID': 'other-run'}, receipt_path)
+    stale = {**receipt, 'checked_at': (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()}
+    receipt_path.write_text(json.dumps(stale))
+    with pytest.raises(configuration.ConfigError, match='Public gate refused'):
+        deployment_guard.require_public_gate(settings, receipt_path)
+    receipt_path.write_text(json.dumps(receipt))
+    monkeypatch.setattr(deployment_manifest, 'source_identity', lambda root: ('b' * 40, {}))
+    with pytest.raises(configuration.ConfigError, match='Public gate refused'):
+        deployment_guard.require_public_gate(settings, receipt_path)
     broken={**rows['budget'],'estimated_seven_day_usd':float('nan')}
     paths['budget'].write_text(json.dumps(broken))
     with pytest.raises(ValueError,match='finite'):gate(paths,'fixture-only')

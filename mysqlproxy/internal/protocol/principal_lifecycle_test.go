@@ -82,7 +82,8 @@ func TestPrincipalRunDisconnectCleanup(t *testing.T) {
 			handshake = append(handshake, []byte("fake_fixture\x00")...)
 			handshake = append(handshake, 20)
 			handshake = append(handshake, make([]byte, 20)...)
-			handshake = append(handshake, []byte("testdb\x00")...)
+			t.Setenv("DECEPTION_DATABASE", "brightcart_prod")
+			handshake = append(handshake, []byte("brightcart_prod\x00")...)
 			if err := peer.sendPacket(client, handshake, 1); err != nil {
 				t.Fatal(err)
 			}

@@ -5,15 +5,17 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from configuration import ROOT, PROJECT, ConfigError, load, render, write_artifacts
+from configuration import ROOT, PROJECT, ConfigError, exposure_mode, load, render, write_artifacts
 
 
 def main():
     try:
         flags,policy,obs,env,compose=load()
+        if exposure_mode(env) != 'local':
+            raise ConfigError('State verification requires local exposure mode')
         if not flags['analysis.session_behavior']:
             raise ConfigError('State verification requires analysis.session_behavior=true')
-        write_artifacts(render(flags,policy,obs,compose))
+        write_artifacts(render(flags,policy,obs,compose,env=env))
         pwsh=shutil.which('pwsh') or shutil.which('powershell')
         if not pwsh:
             bundled=Path(os.environ.get('USERPROFILE',''))/'.cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe'

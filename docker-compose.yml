@@ -386,9 +386,6 @@ services:
     build:
       context: ./pgproxy
       dockerfile: Dockerfile
-    ports:
-      - "127.0.0.1:${PGPROXY_HOST_PORT:-5432}:5432"
-      - "127.0.0.1:9090:9090"
     environment:
       PROXY_LISTEN_ADDR: "0.0.0.0:5432"
       PG_BACKEND_ADDR: "postgres:5432"
@@ -418,9 +415,6 @@ services:
     build:
       context: ./mysqlproxy
       dockerfile: Dockerfile
-    ports:
-      - "127.0.0.1:${MYSQLPROXY_HOST_PORT:-3306}:3306"
-      - "127.0.0.1:9091:9091"
     environment:
       PROXY_LISTEN_ADDR: "0.0.0.0:3306"
       MYSQL_BACKEND_ADDR: "mysql:3306"
@@ -514,7 +508,6 @@ services:
       DECEPTION_MYSQL_VERSION_COMMENT: "MySQL Community Server - GPL"
       DECEPTION_MYSQL_VERSION: "8.0.46"
       DECEPTION_POSTGRES_SERVER_VERSION: "16.15"
-      DECEPTION_DATABASE: "testdb"
       DECEPTION_SCHEMA: "public"
       DECEPTION_PORT: "3306"
       PYTHONUNBUFFERED: "1"

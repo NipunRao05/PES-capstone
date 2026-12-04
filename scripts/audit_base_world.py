@@ -1,11 +1,11 @@
 """Print the approved world inventory, never generated rows or lure values."""
 import json
 import sys
-from configuration import ROOT, read_yaml
+from configuration import ROOT, active_world
 
 
 def main():
-    world = read_yaml("deception_engine/schemas/hr.yaml")
+    world = active_world()
     sys.path.insert(0, str(ROOT / "deception_engine"))
     from strategy_registry import StrategyRegistry
     registry = StrategyRegistry.load()
@@ -13,7 +13,7 @@ def main():
         "organization": world["organization"], "database":world["settings"]["database_name"], "schema":"public",
         "tables": [{"name":name,"exposure_depth":table["exposure_depth"],"nominal_rows":table["row_count"],
             "columns":[col["name"] for col in table["columns"]],"trap":table.get("is_trap",False),
-            "strategy_id":registry.strategy_for_asset("hr",name).strategy_id}
+            "strategy_id":registry.strategy_for_asset(world["schema"],name).strategy_id}
             for name,table in world["tables"].items()]}, indent=2))
 
 

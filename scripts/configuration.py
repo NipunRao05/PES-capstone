@@ -17,6 +17,10 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / ".runtime"
 PROJECT = "capstone-main"
+PROXY_PORTS = {
+    "pgproxy": ("PGPROXY_HOST_PORT", 5432, 15432),
+    "mysqlproxy": ("MYSQLPROXY_HOST_PORT", 3306, 13306),
+}
 FEATURES = {
     "core": ("postgres_proxy", "mysql_proxy", "deception_engine"),
     "analysis": ("session_behavior", "evidence_store"),
@@ -89,6 +93,15 @@ def read_yaml(relative):
     return result
 
 
+def active_world():
+    world = read_yaml("deception_engine/schemas/brightcart_retail.yaml")
+    settings = world.get("settings")
+    name = settings.get("database_name") if isinstance(settings, dict) else None
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", name):
+        raise ConfigError("Active world settings.database_name must be a lowercase SQL identifier of at most 63 characters")
+    return world
+
+
 def keys(value, expected, label):
     if not isinstance(value, dict) or set(value) != set(expected):
         raise ConfigError(f"{label}: expected exactly these keys: {', '.join(expected)}")
@@ -148,6 +161,26 @@ def read_environment():
     if result.get("COMPOSE_PROJECT_NAME", PROJECT) != PROJECT:
         raise ConfigError("COMPOSE_PROJECT_NAME must be capstone-main to preserve existing volumes")
     return result
+
+
+def exposure_mode(env):
+    mode = env.get("NEXORA_EXPOSURE_MODE", "local")
+    if mode not in {"local", "cloud-public"}:
+        raise ConfigError("NEXORA_EXPOSURE_MODE: expected local or cloud-public")
+    return mode
+
+
+def proxy_host_ports(env):
+    mode = exposure_mode(env)
+    ports = {}
+    for service, (name, default, _) in PROXY_PORTS.items():
+        value = env.get(name) or str(default)
+        if not re.fullmatch(r"[0-9]{1,5}", value) or not 1 <= int(value) <= 65535:
+            raise ConfigError(f"{name}: expected integer port in 1..65535")
+        ports[service] = int(value)
+        if mode == "cloud-public" and ports[service] != default:
+            raise ConfigError("cloud-public requires the standard proxy host ports 3306 and 5432")
+    return ports
 
 
 def load():
@@ -223,6 +256,7 @@ def load():
         boolean(value, f"categories.{name}")
 
     env = read_environment()
+    ports = proxy_host_ports(env)
     if env.get('HONEYPOT_DEPLOYMENT_MODE','false')=='true':
         from deployment_guard import validate_secrets
         validate_secrets(env)
@@ -261,6 +295,8 @@ def load():
         if not value.strip() or value.lower().startswith("change_me"):
             raise ConfigError(f"{name}: missing or placeholder secret; set a nonempty local value")
     if flags["deception.deceptive_principals"]:
+        if not env.get("DECEPTIVE_PRINCIPAL_HMAC_SECRET"):
+            raise ConfigError("DECEPTIVE_PRINCIPAL_HMAC_SECRET: missing or empty; restore the existing stable key")
         try:
             valid = len(base64.b64decode(env.get("DECEPTIVE_PRINCIPAL_HMAC_SECRET", ""), validate=True)) >= 32
         except (ValueError, binascii.Error):
@@ -292,13 +328,8 @@ def load():
         if env[name] in {env["PG_DECOY_PASSWORD"], env["MYSQL_DECOY_PASSWORD"], env["MYSQL_DECOY_ROOT_PASSWORD"]}:
             raise ConfigError(name + ": runtime secret must differ from public decoy passwords")
     env["RESEARCH_OPERATOR_KEY"]=hmac.new(env["PG_RUNTIME_PASSWORD"].encode(),b"research-export-ack-v1",hashlib.sha256).hexdigest()
-    ports = []
-    for name, default in (("PGPROXY_HOST_PORT", "5432"), ("MYSQLPROXY_HOST_PORT", "3306")):
-        value = env.get(name) or default
-        if not re.fullmatch(r"[0-9]{1,5}", value) or not 1 <= int(value) <= 65535:
-            raise ConfigError(f"{name}: expected integer port in 1..65535")
-        ports.append(int(value))
-    reserved = {9090, 9091, 8001, 9092, 9644}
+    env["GRAFANA_EVIDENCE_READ_TOKEN"]=hmac.new(env["PG_RUNTIME_PASSWORD"].encode(),b"grafana-evidence-read-v1",hashlib.sha256).hexdigest()
+    reserved = {9090, 9091, 8001, 9092, 9644} | {row[2] for row in PROXY_PORTS.values()}
     for enabled, values in ((flags["analysis.session_behavior"], {8000, 8003}),
                             (flags["analysis.evidence_store"], {8011}),
                             (flags["infrastructure.scaling"], {9095}),
@@ -308,7 +339,7 @@ def load():
                             (flags["observability.loki"], {3100})):
         if enabled:
             reserved |= values
-    if len(set(ports)) != 2 or set(ports) & reserved:
+    if len(set(ports.values())) != len(PROXY_PORTS) or set(ports.values()) & reserved:
         raise ConfigError("Proxy host ports collide with each other or another enabled service")
     compose = read_yaml("docker-compose.yml")
     if not isinstance(compose.get("services"), dict):
@@ -316,10 +347,12 @@ def load():
     return flags, policy, obs, env, compose
 
 
-def build_model(flags, policy, obs, compose):
+def build_model(flags, policy, obs, compose, *, env=None):
     model = copy.deepcopy(compose)
     model["name"] = PROJECT
     services = model["services"]
+    world = active_world()
+    personas = world["server_personas"]
     excluded = {"mitre-agent", "ai-agent", "llm-agent", "llm-agent-api", "local-llm"}
     for feature, names in SERVICES.items():
         if not flags[feature]:
@@ -360,6 +393,7 @@ def build_model(flags, policy, obs, compose):
         if name == "scaling-agent":
             environment["METRIC_SCALING_ENABLED"] = str(flags["observability.prometheus"]).lower()
         if name == "evidence-store":
+            environment["GRAFANA_EVIDENCE_READ_TOKEN"] = "${GRAFANA_EVIDENCE_READ_TOKEN:?canonical launcher required}"
             environment["RESEARCH_OPERATOR_KEY"]="${RESEARCH_OPERATOR_KEY:?canonical launcher required}"
             environment.update(EVIDENCE_TTL_SECONDS=str(policy["research"]["retention_seconds"]),
                 TRACE_INDEX_CAPACITY=str(policy["research"]["trace_index_capacity"]),
@@ -374,21 +408,22 @@ def build_model(flags, policy, obs, compose):
             environment["SCRAPE_TIMEOUT"] = str(obs["bridge_timeout_seconds"])
             environment["HONEYPOT_MODE"] = "deterministic_rule_based"
             environment["HONEYPOT_FEATURES"] = json.dumps(flags, sort_keys=True)
-        if name in {"pgproxy", "mysqlproxy"}:
-            port=15432 if name=="pgproxy" else 13306
-            environment["OPERATOR_LISTEN_ADDR"]="0.0.0.0:"+str(port)
-            service.setdefault("ports",[]).append("127.0.0.1:"+str(port)+":"+str(port))
-            environment["HONEYPOT_WORLD_ID"] = read_yaml("deception_engine/schemas/hr.yaml")["world_id"]
-            environment["PG_PERSONA_VERSION"] = read_yaml("deception_engine/schemas/hr.yaml")["server_personas"]["postgres"]
+        if name in PROXY_PORTS:
+            environment["OPERATOR_LISTEN_ADDR"] = f"0.0.0.0:{PROXY_PORTS[name][2]}"
+            environment["DECEPTION_DATABASE"] = world["settings"]["database_name"]
+            environment["HONEYPOT_WORLD_ID"] = world["world_id"]
+            environment["HONEYPOT_WORLD_VERSION"] = str(world["world_version"])
+            if name == "pgproxy":
+                environment["PG_PERSONA_VERSION"] = personas["postgres"]
         if name in {"pgproxy", "mysqlproxy", "deception-engine"} and not flags["deception.deceptive_principals"]:
             environment["DECEPTIVE_PRINCIPAL_HMAC_SECRET"] = ""
         if name == "deception-engine":
             environment.update(TRACE_OUTBOX_CAPACITY=str(policy["research"]["outbox_capacity"]),
                 TRACE_OUTBOX_RETENTION_SECONDS=str(policy["research"]["outbox_retention_seconds"]),
                 TRACE_OUTBOX_MAX_ATTEMPTS=str(policy["research"]["outbox_max_attempts"]))
-            personas = read_yaml("deception_engine/schemas/hr.yaml")["server_personas"]
             environment["DECEPTION_MYSQL_VERSION"] = personas["mysql"]
             environment["DECEPTION_POSTGRES_SERVER_VERSION"] = personas["postgres"]
+            environment["DECEPTION_HOSTNAME"] = world["organization"]["hostname"]
             mapping = {"max_query_bytes": "DECIDE_MAX_QUERY_BYTES", "rate_limit_enabled": "DECIDE_RATE_LIMIT_ENABLED",
                        "rate_window_seconds": "DECIDE_RATE_LIMIT_WINDOW_SECONDS", "per_session": "DECIDE_RATE_LIMIT_PER_SESSION",
                        "per_client": "DECIDE_RATE_LIMIT_PER_CLIENT", "global_limit": "DECIDE_RATE_LIMIT_GLOBAL",
@@ -442,6 +477,13 @@ def build_model(flags, policy, obs, compose):
             for value in services["prometheus"]["command"]
         ]
     if "grafana" in services:
+        if flags["analysis.evidence_store"]:
+            grafana = services["grafana"]
+            grafana["build"] = {"context": "./observability/grafana/image"}
+            grafana["environment"].update(
+                GF_AUTH_ANONYMOUS_ENABLED="false",
+                GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH="/var/lib/grafana/dashboards/security.json",
+                GRAFANA_EVIDENCE_READ_TOKEN="${GRAFANA_EVIDENCE_READ_TOKEN:?canonical launcher required}")
         services["grafana"]["volumes"] = [
             "./.runtime/grafana/provisioning:/etc/grafana/provisioning:ro",
             "./.runtime/grafana/dashboards:/var/lib/grafana/dashboards:ro",
@@ -457,7 +499,8 @@ def build_model(flags, policy, obs, compose):
                 used_volumes.add(source)
     model["volumes"] = {name: value for name, value in model.get("volumes", {}).items() if name in used_volumes}
     from runtime_hardening import apply
-    return apply(model,flags,policy['research'])
+    env = {} if env is None else env
+    return apply(model, flags, policy['research'], exposure_mode(env), proxy_host_ports(env))
 
 
 def monitoring(flags, obs):
@@ -505,19 +548,20 @@ def monitoring(flags, obs):
     return prometheus, {"groups": groups}
 
 
-def render(flags, policy, obs, compose):
+def render(flags, policy, obs, compose, *, env=None):
     """Return artifacts in memory. Secrets remain Compose placeholders."""
     if flags["observability.loki"]:
         read_yaml("observability/promtail.yaml")
         read_yaml("observability/loki/loki-config.yaml")
-    model = build_model(flags, policy, obs, compose)
+    model = build_model(flags, policy, obs, compose, env=env)
     from runtime_hardening import gateway_configuration
     artifacts = {"compose.yaml": model,"operator-nginx.conf":gateway_configuration(model)}
     if flags["observability.prometheus"]:
         prometheus, alerts = monitoring(flags, obs)
         artifacts.update({"prometheus.yml": prometheus, "alerts.yml": alerts})
     if flags["observability.grafana"]:
-        from dashboard import make_dashboard
+        from dashboard import make_dashboard, make_demo_dashboard
+        artifacts["grafana/dashboards/demo_overview.json"] = make_demo_dashboard(flags)
         artifacts["grafana/dashboards/operations_overview.json"] = make_dashboard(flags, obs)
         if flags["infrastructure.scaling"] and obs["categories"]["scaling"]:
             try:
@@ -526,6 +570,21 @@ def render(flags, policy, obs, compose):
             except (OSError, UnicodeError, ValueError):
                 raise ConfigError("scaling_timeline.json: invalid dashboard JSON") from None
         datasources = read_yaml("observability/grafana/provisioning/datasources/prometheus.yml")
+        if flags["analysis.evidence_store"]:
+            from security_dashboard import dashboards
+            pages = dashboards(flags["infrastructure.scaling"] and obs["categories"]["scaling"])
+            for name, page in pages.items():
+                artifacts[f"grafana/dashboards/{name}.json"] = page
+            artifacts["grafana/dashboards/operations_overview.json"]["links"] = pages["security"]["links"]
+            scaling_dashboard = artifacts.get("grafana/dashboards/scaling_timeline.json")
+            if scaling_dashboard:
+                scaling_dashboard["links"] = pages["security"]["links"]
+            datasources["datasources"].append({
+                "name": "Retained evidence", "uid": "retained-evidence", "type": "yesoreyeram-infinity-datasource",
+                "access": "proxy", "editable": False,
+                "jsonData": {"allowedHosts": ["http://operator-gateway:8013"], "httpHeaderName1": "X-Evidence-Read"},
+                "secureJsonData": {"httpHeaderValue1": "$GRAFANA_EVIDENCE_READ_TOKEN"},
+            })
         datasources["datasources"] = [d for d in datasources["datasources"] if d["type"] != "loki" or flags["observability.loki"]]
         artifacts["grafana/provisioning/datasources/main.yml"] = datasources
         artifacts["grafana/provisioning/dashboards/main.yml"] = {
@@ -558,7 +617,7 @@ def write_artifacts(artifacts):
         temp = target.with_suffix(target.suffix + ".tmp")
         temp.write_text(text, encoding="utf-8")
         temp.replace(target)
-    owned_optional = ("grafana/dashboards/scaling_timeline.json",)
+    owned_optional = tuple(f"grafana/dashboards/{name}.json" for name in ("scaling_timeline","security","sessions","investigation"))
     for relative in owned_optional:
         if relative not in artifacts:
             target = RUNTIME / relative

@@ -40,7 +40,7 @@ class TestStatefulPostgresCRUD(unittest.TestCase):
     def setUp(self):
         self.old = (api._schema_loader, api._generator, api._exposure, api._mutations)
         self.old_rate_limit = api.DECIDE_RATE_LIMIT_ENABLED
-        api._schema_loader = SchemaLoader()
+        api._schema_loader = SchemaLoader(default_schema="hr")
         api._generator = DataGenerator()
         api._exposure = MagicMock()
         api._exposure.get_depth.return_value = 1

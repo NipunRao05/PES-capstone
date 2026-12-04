@@ -18,6 +18,7 @@ import (
 // More ParameterStatus messages than the initial implementation's auth budget
 // reproduces the live PostgreSQL handshake regression without a real database.
 func TestContainedSCRAMSeparatesIdentitiesAndHandlesStartupParameters(t *testing.T) {
+	t.Setenv("DECEPTION_DATABASE", "brightcart_prod")
 	t.Setenv("PG_DECOY_PASSWORD", "frontend-fixture-secret")
 	t.Setenv("PG_RUNTIME_PASSWORD", "backend-fixture-secret")
 	pc, client := net.Pipe()
@@ -27,7 +28,6 @@ func TestContainedSCRAMSeparatesIdentitiesAndHandlesStartupParameters(t *testing
 		c.SetDeadline(time.Now().Add(5 * time.Second))
 	}
 	h := NewHandler(pc, pb, slog.New(slog.NewTextHandler(io.Discard, nil)), "", nil, nil)
-	h.sess = session.New("192.0.2.1", "postgres", "testdb")
 	backendDone := make(chan error, 1)
 	go func() {
 		peer := &Handler{clientConn: backend}
@@ -36,7 +36,8 @@ func TestContainedSCRAMSeparatesIdentitiesAndHandlesStartupParameters(t *testing
 			backendDone <- err
 			return
 		}
-		if !bytes.Contains(startup, []byte(runtimeUser)) || bytes.Contains(startup, []byte("options")) {
+		user, database := parseStartupParams(startup[8:])
+		if user != runtimeUser || database != "testdb" || bytes.Contains(startup, []byte("options")) {
 			backendDone <- io.ErrUnexpectedEOF
 			return
 		}
@@ -78,8 +79,12 @@ func TestContainedSCRAMSeparatesIdentitiesAndHandlesStartupParameters(t *testing
 		backendDone <- peer.sendToClient(&pgproto3.ReadyForQuery{TxStatus: 'I'})
 	}()
 	done := make(chan error, 1)
-	go func() { done <- h.authenticateContained() }()
+	go func() { done <- h.handleStartup() }()
 	front := pgproto3.NewFrontend(pgproto3.NewChunkReader(client), client)
+	if err := front.Send(&pgproto3.StartupMessage{ProtocolVersion: 196608,
+		Parameters: map[string]string{"user": "postgres", "database": "brightcart_prod", "options": "frontend-only"}}); err != nil {
+		t.Fatal(err)
+	}
 	credentials, _ := scram.SHA256.NewClient("postgres", "frontend-fixture-secret", "")
 	conv := credentials.NewConversation()
 	msg, err := front.Receive()
@@ -131,6 +136,45 @@ func TestContainedSCRAMSeparatesIdentitiesAndHandlesStartupParameters(t *testing
 	}
 	if err = <-backendDone; err != nil {
 		t.Fatal(err)
+	}
+	if h.sess.Database != "brightcart_prod" {
+		t.Fatal("frontend session lost its selected database")
+	}
+}
+
+func TestPhysicalDatabaseRejectedAtFrontendStartup(t *testing.T) {
+	t.Setenv("DECEPTION_DATABASE", "fictional_office")
+	t.Setenv("PG_DECOY_PASSWORD", "frontend-fixture-secret")
+	t.Setenv("PG_RUNTIME_PASSWORD", "backend-fixture-secret")
+	pc, client := net.Pipe()
+	pb, backend := net.Pipe()
+	for _, c := range []net.Conn{pc, client, pb, backend} {
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(time.Second))
+	}
+	h := NewHandler(pc, pb, slog.New(slog.NewTextHandler(io.Discard, nil)), "", nil, nil)
+	done := make(chan error, 1)
+	go func() { done <- h.handleStartup() }()
+	front := pgproto3.NewFrontend(pgproto3.NewChunkReader(client), client)
+	if err := front.Send(&pgproto3.StartupMessage{ProtocolVersion: 196608,
+		Parameters: map[string]string{"user": "postgres", "database": "testdb"}}); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := front.Receive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure, ok := msg.(*pgproto3.ErrorResponse)
+	if !ok || failure.Code != "28P01" || strings.Contains(failure.Message, "testdb") {
+		t.Fatalf("unexpected frontend response %#v", msg)
+	}
+	if err = <-done; err == nil {
+		t.Fatal("physical database accepted")
+	}
+	backend.SetReadDeadline(time.Now().Add(10 * time.Millisecond))
+	var b [1]byte
+	if n, _ := backend.Read(b[:]); n != 0 {
+		t.Fatal("invalid frontend database reached backend")
 	}
 }
 

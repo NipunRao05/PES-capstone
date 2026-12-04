@@ -27,6 +27,7 @@ import (
 // MySQL error_code retains mysql_<number>; sqlstate preserves the separate wire SQLSTATE.
 // Kafka key: session_id (guarantees ordering within a session)
 type RawEvent struct {
+	interceptor.WireResult
 	interceptor.QueryCorrelation
 	PostReturnExplorationDepth int `json:"post_return_exploration_depth,omitempty"`
 	principal.Context
@@ -300,6 +301,7 @@ func (p *Publisher) ingestLoop(ctx context.Context, events <-chan interceptor.Qu
 				return
 			}
 			raw := RawEvent{
+				WireResult:                 qe.WireResult,
 				EventType:                  "query",
 				Protocol:                   "mysql",
 				SessionID:                  qe.SessionID,

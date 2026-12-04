@@ -10,7 +10,7 @@ RUN go mod download
 
 # ── Source layer ──────────────────────────────────────────────────────────────
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build \
+RUN GOMAXPROCS=2 CGO_ENABLED=0 GOOS=linux go build -p 2 \
       -ldflags="-s -w" \
       -o mysqlproxy \
       ./cmd/proxy

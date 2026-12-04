@@ -10,6 +10,7 @@ import (
 	"hash/fnv"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -433,7 +434,11 @@ func removeComments(s string) string {
 }
 
 func activeWorldVersion() int {
-	if os.Getenv("HONEYPOT_WORLD_ID") == "hr_base_v1" {
+	worldID := os.Getenv("HONEYPOT_WORLD_ID")
+	if version, err := strconv.Atoi(os.Getenv("HONEYPOT_WORLD_VERSION")); worldID != "" && err == nil && version > 0 {
+		return version
+	}
+	if worldID == "hr_base_v1" {
 		return 1
 	}
 	return 0

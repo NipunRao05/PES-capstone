@@ -16,3 +16,15 @@ func TestExtendedExecutionRemainsUnverified(t *testing.T) {
 		t.Fatal(event)
 	}
 }
+
+func TestSimpleOutcomeCarriesConfiguredWorld(t *testing.T) {
+	t.Setenv("HONEYPOT_WORLD_ID", "brightcart_retail_v1")
+	t.Setenv("HONEYPOT_WORLD_VERSION", "1")
+	in := New(1)
+	sess := session.NewFromStartup(nil, "192.0.2.1:1234")
+	in.InterceptSimpleOutcome(sess, "SELECT customer_id FROM customers", QueryOutcome{Verified: true, Success: true, Authority: "deception"})
+	event := <-in.Events()
+	if event.WorldID != "brightcart_retail_v1" || event.WorldVersion != 1 {
+		t.Fatal(event)
+	}
+}

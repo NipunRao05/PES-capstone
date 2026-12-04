@@ -8,7 +8,7 @@ identity query so SQL-level reconnaissance cannot observe conflicting personas.
 from __future__ import annotations
 
 import os
-from base_world import SERVER_PERSONAS
+from base_world import ACTIVE_WORLD, SERVER_PERSONAS
 
 MYSQL_VERSION = os.environ.get("DECEPTION_MYSQL_VERSION", SERVER_PERSONAS["mysql"])
 MYSQL_VERSION_COMMENT = os.environ.get(
@@ -19,6 +19,6 @@ POSTGRES_VERSION = os.environ.get(
     "DECEPTION_POSTGRES_VERSION",
     f"PostgreSQL {POSTGRES_SERVER_VERSION} on x86_64-pc-linux-gnu, compiled by gcc, 64-bit",
 )
-DEFAULT_DATABASE = os.environ.get("DECEPTION_DATABASE", "testdb")
+DEFAULT_DATABASE = ACTIVE_WORLD["settings"]["database_name"]
 DEFAULT_SCHEMA = os.environ.get("DECEPTION_SCHEMA", "public")
 

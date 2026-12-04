@@ -1,12 +1,12 @@
 {
-  "title": "Scaling Timeline",
   "uid": "capstone-scaling",
-  "tags": [
-    "capstone",
-    "scaling",
-    "keda"
-  ],
-  "refresh": "5s",
+  "title": "Scaling Analytics",
+  "description": "NEXORA | Security Observability",
+  "schemaVersion": 39,
+  "version": 2,
+  "editable": false,
+  "timezone": "browser",
+  "refresh": "30s",
   "time": {
     "from": "now-1h",
     "to": "now"
@@ -15,422 +15,575 @@
     {
       "id": 1,
       "type": "stat",
-      "title": "Current Replicas",
+      "title": "Automatic Control",
+      "description": "Deterministic automatic target control at the selected range end.",
       "gridPos": {
         "x": 0,
         "y": 0,
-        "w": 3,
+        "w": 4,
         "h": 4
       },
-      "targets": [
-        {
-          "expr": "capstone_scaling_current_replicas"
-        }
-      ],
-      "options": {
-        "colorMode": "background",
-        "graphMode": "area"
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
       },
       "fieldConfig": {
         "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "steps": [
-              {
-                "color": "green",
-                "value": 1
-              },
-              {
-                "color": "yellow",
-                "value": 4
-              },
-              {
-                "color": "red",
-                "value": 8
+          "unit": "short",
+          "noValue": "Unavailable",
+          "custom": {},
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "Disabled",
+                  "color": "gray"
+                },
+                "1": {
+                  "text": "Enabled",
+                  "color": "green"
+                }
               }
-            ]
-          }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "values": false
         }
-      }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capstone_scaling_autoscaling_enabled",
+          "legendFormat": "Automatic control",
+          "instant": true,
+          "range": false
+        }
+      ]
     },
     {
       "id": 2,
       "type": "stat",
-      "title": "Scale-Up Events",
+      "title": "Desired Replica Target",
+      "description": "Logical desired target reported by the scaling agent.",
       "gridPos": {
-        "x": 3,
+        "x": 4,
         "y": 0,
-        "w": 3,
+        "w": 4,
         "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "Unavailable",
+          "custom": {}
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "values": false
+        }
       },
       "targets": [
         {
-          "expr": "capstone_scaling_scale_up_events"
+          "refId": "A",
+          "expr": "capstone_scaling_desired_replicas",
+          "legendFormat": "Logical target",
+          "instant": false,
+          "range": true
         }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "fixedColor": "red",
-            "mode": "fixed"
-          }
-        }
-      }
+      ]
     },
     {
       "id": 3,
       "type": "stat",
-      "title": "Scale-Down Events",
+      "title": "Scaling Decisions",
+      "description": "Prometheus estimates of target changes in the selected window.",
       "gridPos": {
-        "x": 6,
+        "x": 8,
         "y": 0,
-        "w": 3,
+        "w": 4,
         "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "Unavailable",
+          "custom": {}
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value_and_name",
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "values": false
+        }
       },
       "targets": [
         {
-          "expr": "capstone_scaling_scale_down_events"
+          "refId": "A",
+          "expr": "increase(capstone_scaling_scale_up_events[$__range])",
+          "legendFormat": "Up",
+          "instant": true,
+          "range": false
+        },
+        {
+          "refId": "B",
+          "expr": "increase(capstone_scaling_scale_down_events[$__range])",
+          "legendFormat": "Down",
+          "instant": true,
+          "range": false
         }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "fixedColor": "blue",
-            "mode": "fixed"
-          }
-        }
-      }
+      ]
     },
     {
       "id": 4,
       "type": "stat",
-      "title": "Noise Suppressed",
+      "title": "Latest Pressure Score",
+      "description": "Latest EWMA-smoothed input score in the selected series.",
       "gridPos": {
-        "x": 9,
+        "x": 12,
         "y": 0,
-        "w": 3,
+        "w": 4,
         "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "noValue": "Unavailable",
+          "custom": {}
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "values": false
+        }
       },
       "targets": [
         {
-          "expr": "capstone_scaling_noise_signals"
+          "refId": "A",
+          "expr": "capstone_scaling_scale_pressure",
+          "legendFormat": "Pressure",
+          "instant": false,
+          "range": true
         }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "fixedColor": "gray",
-            "mode": "fixed"
-          }
-        }
-      }
+      ]
     },
     {
       "id": 5,
       "type": "stat",
-      "title": "Global Mean Score",
+      "title": "Scoring Inputs",
+      "description": "Accepted input count estimated over the selected window.",
       "gridPos": {
-        "x": 12,
+        "x": 16,
         "y": 0,
-        "w": 3,
+        "w": 4,
         "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "Unavailable",
+          "custom": {}
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "values": false
+        }
       },
       "targets": [
         {
-          "expr": "capstone_scaling_scorer_mean"
+          "refId": "A",
+          "expr": "increase(capstone_scaling_total_signals[$__range])",
+          "legendFormat": "Accepted",
+          "instant": true,
+          "range": false
         }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "decimals": 3,
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "steps": [
-              {
-                "color": "green",
-                "value": 0
-              },
-              {
-                "color": "yellow",
-                "value": 0.3
-              },
-              {
-                "color": "red",
-                "value": 0.6
-              }
-            ]
-          }
-        }
-      }
+      ]
     },
     {
       "id": 6,
       "type": "stat",
-      "title": "Global Std Dev",
+      "title": "Filtered Noise Inputs",
+      "description": "Selected-window estimate of inputs excluded from target decisions.",
       "gridPos": {
-        "x": 15,
+        "x": 20,
         "y": 0,
-        "w": 3,
+        "w": 4,
         "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "Unavailable",
+          "custom": {}
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "values": false
+        }
       },
       "targets": [
         {
-          "expr": "capstone_scaling_scorer_std_dev"
+          "refId": "A",
+          "expr": "increase(capstone_scaling_noise_signals[$__range])",
+          "legendFormat": "Filtered",
+          "instant": true,
+          "range": false
         }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "decimals": 3
-        }
-      }
+      ]
     },
     {
       "id": 7,
-      "type": "stat",
-      "title": "Total Samples",
+      "type": "timeseries",
+      "title": "Desired Target & Budget",
+      "description": "Logical replicas and configured ceiling. The current deployment does not measure running replicas.",
       "gridPos": {
-        "x": 18,
-        "y": 0,
-        "w": 3,
-        "h": 4
+        "x": 0,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "Unavailable",
+          "custom": {
+            "fillOpacity": 8
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
       },
       "targets": [
         {
-          "expr": "capstone_scaling_scorer_count"
+          "refId": "A",
+          "expr": "capstone_scaling_desired_replicas",
+          "legendFormat": "Desired target",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "capstone_scaling_max_replica_budget",
+          "legendFormat": "Budget",
+          "instant": false,
+          "range": true
         }
       ]
     },
     {
       "id": 8,
-      "type": "stat",
-      "title": "Trap Triggers",
+      "type": "timeseries",
+      "title": "Scaling Pressure & Thresholds",
+      "description": "Scale-up has a 30-second cooldown. Scale-down requires two minutes below the low-pressure threshold.",
       "gridPos": {
-        "x": 21,
-        "y": 0,
-        "w": 3,
-        "h": 4
+        "x": 12,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "noValue": "Unavailable",
+          "custom": {
+            "fillOpacity": 8
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
       },
       "targets": [
         {
-          "expr": "capstone_scaling_trap_signals_total"
+          "refId": "A",
+          "expr": "capstone_scaling_scale_pressure",
+          "legendFormat": "Smoothed pressure",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "0 * capstone_scaling_scale_pressure + 0.6",
+          "legendFormat": "Scale-up threshold",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "0 * capstone_scaling_scale_pressure + 0.3",
+          "legendFormat": "Scale-down threshold",
+          "instant": false,
+          "range": true
         }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "steps": [
-              {
-                "color": "green",
-                "value": 0
-              },
-              {
-                "color": "red",
-                "value": 1
-              }
-            ]
-          }
-        }
-      }
+      ]
     },
     {
       "id": 9,
       "type": "timeseries",
-      "title": "Replica Count Timeline",
-      "description": "Intent-driven scaling \u2014 not CPU-based",
+      "title": "Scoring Input Rates",
+      "description": "Inputs include periodic infrastructure polls and session profiles. Total accepted includes noise.",
       "gridPos": {
         "x": 0,
-        "y": 4,
+        "y": 12,
         "w": 24,
         "h": 8
       },
-      "targets": [
-        {
-          "expr": "capstone_scaling_current_replicas",
-          "legendFormat": "replica target"
-        },
-        {
-          "expr": "capstone_scaling_scorer_mean + 2*capstone_scaling_scorer_std_dev",
-          "legendFormat": "Z-score threshold (mean+2\u03c3)"
-        }
-      ],
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "min": 0,
-          "max": 12,
+          "unit": "ops",
+          "noValue": "Unavailable",
           "custom": {
-            "lineWidth": 3,
-            "fillOpacity": 15
+            "fillOpacity": 8
           }
         },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "replica target"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "fixedColor": "red",
-                  "mode": "fixed"
-                }
-              },
-              {
-                "id": "custom.lineWidth",
-                "value": 3
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "Z-score threshold (mean+2\u03c3)"
-            },
-            "properties": [
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "fill": "dash"
-                }
-              },
-              {
-                "id": "color",
-                "value": {
-                  "fixedColor": "orange",
-                  "mode": "fixed"
-                }
-              }
-            ]
-          }
-        ]
-      }
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(capstone_scaling_total_signals[$__rate_interval])",
+          "legendFormat": "Total accepted",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "clamp_min(rate(capstone_scaling_total_signals[$__rate_interval]) - rate(capstone_scaling_noise_signals[$__rate_interval]), 0)",
+          "legendFormat": "Non-noise",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "rate(capstone_scaling_noise_signals[$__rate_interval])",
+          "legendFormat": "Noise filtered",
+          "instant": false,
+          "range": true
+        }
+      ]
     },
     {
       "id": 10,
-      "type": "timeseries",
-      "title": "Aggregate Scaling Score and Target",
-      "gridPos": {
-        "x": 0,
-        "y": 12,
-        "w": 12,
-        "h": 8
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "capstone_scaling_scorer_mean",
-          "legendFormat": "global score mean"
-        },
-        {
-          "refId": "B",
-          "expr": "capstone_scaling_current_replicas",
-          "legendFormat": "desired replica target"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0
-        },
-        "overrides": []
-      },
-      "description": "Per-session series retired. Detailed session investigations use Evidence Store or Loki.",
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        }
-      }
-    },
-    {
-      "id": 11,
-      "type": "timeseries",
-      "title": "Signal Rate vs Noise Rate",
-      "gridPos": {
-        "x": 12,
-        "y": 12,
-        "w": 12,
-        "h": 8
-      },
-      "targets": [
-        {
-          "expr": "rate(capstone_scaling_total_signals[1m])",
-          "legendFormat": "all signals/s"
-        },
-        {
-          "expr": "rate(capstone_scaling_noise_signals[1m])",
-          "legendFormat": "noise/s (bots)"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "reqps"
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "noise/s (bots)"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "fixedColor": "gray",
-                  "mode": "fixed"
-                }
-              }
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "id": 12,
-      "type": "timeseries",
-      "title": "Aggregate Scaling Score and Target",
+      "type": "stat",
+      "title": "Safe Mode",
+      "description": "Whether the operator safe-mode hold is enabled.",
       "gridPos": {
         "x": 0,
         "y": 20,
-        "w": 24,
-        "h": 8
+        "w": 12,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "Unavailable",
+          "custom": {},
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "Disabled",
+                  "color": "gray"
+                },
+                "1": {
+                  "text": "Enabled",
+                  "color": "green"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "values": false
+        }
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "capstone_scaling_scorer_mean",
-          "legendFormat": "global score mean"
-        },
-        {
-          "refId": "B",
-          "expr": "capstone_scaling_current_replicas",
-          "legendFormat": "desired replica target"
+          "expr": "capstone_scaling_safe_mode",
+          "legendFormat": "Safe mode",
+          "instant": true,
+          "range": false
         }
-      ],
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "stat",
+      "title": "Manual Override",
+      "description": "Whether an explicit replica target overrides deterministic control.",
+      "gridPos": {
+        "x": 12,
+        "y": 20,
+        "w": 12,
+        "h": 4
       },
-      "description": "Per-session series retired. Detailed session investigations use Evidence Store or Loki.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "min": 0
+          "noValue": "Unavailable",
+          "custom": {},
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "Disabled",
+                  "color": "gray"
+                },
+                "1": {
+                  "text": "Enabled",
+                  "color": "green"
+                }
+              }
+            }
+          ]
         },
         "overrides": []
-      }
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capstone_scaling_manual_override_active",
+          "legendFormat": "Manual override",
+          "instant": true,
+          "range": false
+        }
+      ]
     }
-  ],
-  "schemaVersion": 36
+  ]
 }

@@ -51,7 +51,7 @@ class PrincipalTests(unittest.TestCase):
 
     def command(self, sql, protocol='postgres', session='creator', **extra):
         return self.reg.command(dict(protocol=protocol, username='postgres' if protocol=='postgres' else 'root',
-                                     session_id=session, sql=sql, **extra))
+                                     session_id=session, sql=sql, **extra), database='testdb')
 
     def create(self, protocol='postgres', name='fake_compro1'):
         sql = f"CREATE USER {name} " + ("PASSWORD" if protocol=='postgres' else "IDENTIFIED BY") + f" '{self.password}'"
@@ -107,7 +107,8 @@ class PrincipalTests(unittest.TestCase):
 
     def test_permission_and_transaction_rejection(self):
         with self.assertRaises(PrincipalError):
-            self.reg.command(dict(protocol='postgres', username='proxyuser', session_id='s', sql='CREATE USER fake_x PASSWORD \'secret123\''))
+            self.reg.command(dict(protocol='postgres', username='proxyuser', session_id='s',
+                                  sql='CREATE USER fake_x PASSWORD \'secret123\''), database='testdb')
         with self.assertRaises(PrincipalError): self.command("CREATE USER fake_x PASSWORD 'secret123'",transaction_active=True)
         self.assertEqual(self.reg.metrics()['deceptive_principals_created_total'],0)
 
@@ -196,7 +197,7 @@ class PersistentStateTests(PrincipalTests):
         self.trace_patch = patch.object(live_trace, 'sink', MagicMock())
         self.trace_patch.start().submit.return_value = 'NOT_ATTEMPTED'
         self.old={name:getattr(api,name) for name in ('_schema_loader','_generator','_exposure','_mutations','DECIDE_RATE_LIMIT_ENABLED')}
-        api._schema_loader=SchemaLoader();api._generator=DataGenerator()
+        api._schema_loader=SchemaLoader(default_schema="hr");api._generator=DataGenerator()
         api._exposure=ExposureTracker(self.redis);api._mutations=MutationStore(self.redis)
         api.DECIDE_RATE_LIMIT_ENABLED=False
         self.create('mysql')
@@ -224,6 +225,23 @@ class PersistentStateTests(PrincipalTests):
         self.q('begin');self.q('update employees set salary = 98765 where id = 1')
         self.native('s2')
         self.assertEqual(self.q('select salary from employees where id = 1','s2')['rows'],baseline)
+    def test_brightcart_committed_overlay_survives_principal_reconnect(self):
+        api._schema_loader = SchemaLoader()
+        grant = dict(protocol='mysql', username='root', session_id='creator',
+                     sql='GRANT SELECT,UPDATE ON brightcart_prod.* TO fake_compro1')
+        self.reg.command(grant, database=api.visible_database_name())
+        with self.assertRaises(PrincipalError):
+            self.reg.command({**grant, 'sql': grant['sql'].replace('brightcart_prod', 'testdb')},
+                             database=api.visible_database_name())
+        sql = 'select stock_qty from products where product_id = 1'
+        baseline = self.q(sql)['rows']
+        self.assertEqual(baseline, [{'stock_qty': 207}])
+        self.assertEqual(self.q('update products set stock_qty = 400 where product_id = 1')['affected_rows'], 1)
+        api._mutations.cleanup_session('s1')
+        self.native('s2')
+        self.assertEqual(self.q('select database()', 's2')['rows'], [{'database()': 'brightcart_prod'}])
+        self.assertEqual(self.q(sql, 's2')['rows'], [{'stock_qty': 400}])
+        self.assertEqual(api._generator.retail_rows('products')[0]['stock_qty'], 207)
     def test_concurrent_commit_conflict_and_unsupported_operation(self):
         self.q('begin');self.q('update employees set salary = 10101 where id = 1')
         self.native('s2');self.q('update employees set salary = 20202 where id = 1','s2')

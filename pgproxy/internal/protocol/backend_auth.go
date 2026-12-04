@@ -14,6 +14,14 @@ import (
 )
 
 const runtimeUser = "honeypot_pg_runtime"
+const backendDatabase = "testdb"
+
+func visibleDatabase() string {
+	if name := os.Getenv("DECEPTION_DATABASE"); name != "" {
+		return name
+	}
+	return backendDatabase // Compatibility for the standalone proxy without the canonical launcher.
+}
 
 // Frontend SCRAM and backend SCRAM are independent conversations. No attacker
 // startup parameter, identity, proof, or option is forwarded to the backend.
@@ -38,7 +46,7 @@ func (h *Handler) authenticateContained() (err error) {
 	}()
 	password := os.Getenv("PG_DECOY_PASSWORD")
 	backendPassword := os.Getenv("PG_RUNTIME_PASSWORD")
-	if h.sess.Username != "postgres" || h.sess.Database != "testdb" || password == "" || backendPassword == "" {
+	if h.sess.Username != "postgres" || h.sess.Database != visibleDatabase() || password == "" || backendPassword == "" {
 		return fail
 	}
 	credentials, e := scram.SHA256.NewClient("", password, "")
@@ -99,7 +107,7 @@ func (h *Handler) authenticateContained() (err error) {
 	}
 
 	stage = "backend_startup"
-	startup := (&pgproto3.StartupMessage{ProtocolVersion: 196608, Parameters: map[string]string{"user": runtimeUser, "database": "testdb", "client_encoding": "UTF8"}})
+	startup := (&pgproto3.StartupMessage{ProtocolVersion: 196608, Parameters: map[string]string{"user": runtimeUser, "database": backendDatabase, "client_encoding": "UTF8"}})
 	raw, e := startup.Encode(nil)
 	if e != nil {
 		return fail

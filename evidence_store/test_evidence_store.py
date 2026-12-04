@@ -167,6 +167,32 @@ class MemoryRedis:
 
 
 class EvidenceSafetyTests(unittest.TestCase):
+    def test_operator_timeline_escapes_retained_sql_and_preserves_verification(self):
+        from unittest.mock import Mock, patch
+        from main import operator_sessions
+
+        repository = Mock()
+        repository.get_session.return_value = {
+            'protocol': 'mysql', 'traffic_origin': 'operator_validation', 'user_attempted': '<user>',
+            'queries': [
+                {'event_id': 'one', 'query_normalized': 'select <script>',
+                 'response': {'outcome_verified': True, 'success': False, 'authority': 'policy', 'error_code': 'mysql_1142'}},
+                {'event_id': 'two', 'response': {'success': True, 'authority': 'backend'}},
+            ],
+        }
+        repository.list_sessions.return_value = [{'session_id': 'id?other=<tag>', 'protocol': 'mysql'}]
+        with patch('main.require_runtime', return_value=Mock(repository=repository)):
+            listing = operator_sessions('').body.decode()
+            response = operator_sessions('id?other=<tag>')
+        page = response.body.decode()
+        self.assertIn('session_id=id%3Fother%3D%3Ctag%3E', listing)
+        self.assertIn('&lt;script&gt;', page)
+        self.assertNotIn('<script>', page)
+        self.assertIn('mysql_1142', page)
+        self.assertIn('Unverified', page)
+        self.assertNotIn('>backend<', page)
+        self.assertLess(page.index('>one<'), page.index('>two<'))
+        self.assertEqual(response.headers['cache-control'], 'no-store')
     def test_query_literals_are_redacted(self):
         query = "SELECT * FROM users WHERE email='person@example.test' AND token=secret-value"
         redacted = redact_query(query)
@@ -317,6 +343,41 @@ class EvidenceSafetyTests(unittest.TestCase):
                 self.assertEqual(current[key], enriched[key])
             for key in ("outcome_verified", "success", "authority", "error_code", "sqlstate"):
                 self.assertEqual(current["response"][key], enriched[key])
+
+    def test_mysql_wire_evidence_preserves_zero_and_omits_unknown_measurements(self):
+        from console import summarize
+        repo = EvidenceRepository(MemoryRedis())
+        base = dict(session_id="wire", protocol="mysql", event_type="query", success=True,
+                    outcome_verified=True, authority="deception", touched_relation="customers")
+        events = [
+            dict(client_visible_result="result_set", result_rows_sent=0),
+            dict(client_visible_result="ok", simulated_effect="relation_dropped",
+                 rows_affected=0, pre_drop_logical_row_count=37),
+            dict(client_visible_result="ok", simulated_effect="row_inserted", rows_affected=1,
+                 touched_relation="RECOVER_YOUR_DATA", fixture_contact="recover@example.invalid"),
+            dict(client_visible_result="error", success=False, simulated_effect="relation_dropped",
+                 rows_affected=1, fixture_contact="not-the-fixture", error_code="mysql_1146", sqlstate="42S02"),
+            dict(outcome_verified=False, client_visible_result="ok", simulated_effect="row_inserted"),
+            dict(client_visible_result="ok", simulated_effect="row_inserted", fixture_contact="unrecognized",
+                 rows_affected=True),
+        ]
+        for index, event in enumerate(events):
+            repo.ingest_kafka("mysql-query-events", {**base, **event}, 0, index)
+        record = repo.get_session("wire")
+        responses = [query["response"] for query in sorted(record["queries"], key=lambda q: q["source_offset"])]
+        self.assertEqual(responses[0]["result_rows_sent"], 0)
+        self.assertNotIn("rows_affected", responses[0])
+        self.assertEqual(responses[1]["pre_drop_logical_row_count"], 37)
+        self.assertEqual(responses[1]["rows_affected"], 0)
+        self.assertEqual(responses[2]["fixture_contact"], "recover@example.invalid")
+        self.assertEqual(responses[3]["error_code"], "mysql_1146")
+        self.assertEqual(responses[3]["sqlstate"], "42S02")
+        self.assertNotIn("simulated_effect", responses[3])
+        self.assertNotIn("client_visible_result", responses[4])
+        self.assertNotIn("rows_affected", responses[5])
+        self.assertNotIn("fixture_contact", responses[5])
+        self.assertIn("Simulated table drop", summarize(record)["activity"])
+        self.assertIn("Fixture note written", summarize(record)["activity"])
 
     def test_phase20_end_to_end_trace_contract(self):
         repository = EvidenceRepository(MemoryRedis())

@@ -1,7 +1,9 @@
 package protocol
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"log/slog"
 	"net"
@@ -14,8 +16,9 @@ import (
 
 // Exercise Run's ordering and deferred cleanup, not just Session setters.
 func TestOrdinarySessionLifecycle(t *testing.T) {
-	for _, name := range []string{"quit", "abrupt_disconnect", "idle_timeout", "wrong_password", "unknown_user", "disconnect_during_auth"} {
+	for _, name := range []string{"quit", "database_selection", "abrupt_disconnect", "idle_timeout", "wrong_password", "unknown_user", "disconnect_during_auth"} {
 		t.Run(name, func(t *testing.T) {
+			t.Setenv("DECEPTION_DATABASE", "brightcart_prod")
 			t.Setenv("MYSQL_DECOY_PASSWORD", "fixture-decoy-password")
 			t.Setenv("MYSQL_RUNTIME_PASSWORD", "fixture-runtime-password")
 			events := make(chan string, 8)
@@ -52,8 +55,11 @@ func TestOrdinarySessionLifecycle(t *testing.T) {
 				if peer.sendPacket(backend, pkt, 2) != nil {
 					return
 				}
-				if name == "quit" {
-					peer.readPacket(backend)
+				if name == "quit" || name == "database_selection" {
+					pkt, err := peer.readPacket(backend)
+					if err != nil || !bytes.Equal(pkt, []byte{comQuit}) {
+						t.Errorf("backend received a database selection or an invalid quit: %x (%v)", pkt, err)
+					}
 				}
 			}()
 			h := NewHandler(proxyClient, proxyBackend, slog.New(slog.NewTextHandler(io.Discard, nil)), "", 20*time.Millisecond, nil, nil)
@@ -80,18 +86,56 @@ func TestOrdinarySessionLifecycle(t *testing.T) {
 				}
 				handshake = append(handshake, byte(len(proof)))
 				handshake = append(handshake, proof...)
-				handshake = append(handshake, []byte("testdb\x00")...)
+				database := "brightcart_prod"
+				if name == "database_selection" {
+					database = "" // The same visible database is selected when omitted.
+				}
+				handshake = append(handshake, []byte(database+"\x00")...)
 				if err := peer.sendPacket(client, handshake, 1); err != nil {
 					t.Fatal(err)
 				}
-				pkt, err := peer.readPacket(client)
-				if err != nil {
+				var header [4]byte
+				if _, err := io.ReadFull(client, header[:]); err != nil {
+					t.Fatal(err)
+				}
+				if header[3] != 2 {
+					t.Fatalf("authentication packet sequence = %d, want 2", header[3])
+				}
+				pkt := make([]byte, int(header[0])|int(header[1])<<8|int(header[2])<<16)
+				if _, err := io.ReadFull(client, pkt); err != nil {
 					t.Fatal(err)
 				}
 				if (pkt[0] == packetERR) != rejected {
 					t.Fatalf("authentication response=%v", pkt)
 				}
-				if name == "quit" {
+				if name == "database_selection" {
+					for _, tc := range []struct {
+						command byte
+						payload string
+						allowed bool
+					}{
+						{comQuery, "USE `brightcart_prod`;", true},
+						{comInitDB, "brightcart_prod", true},
+						{comInitDB, "testdb", false},
+						{comQuery, "USE testdb", false},
+						{comQuery, "USE brightcart_prod; SELECT 1", false},
+					} {
+						if err := peer.sendPacket(client, append([]byte{tc.command}, []byte(tc.payload)...), 0); err != nil {
+							t.Fatal(err)
+						}
+						pkt, err := peer.readPacket(client)
+						if err != nil || len(pkt) < 3 {
+							t.Fatalf("selection response %x: %v", pkt, err)
+						}
+						if tc.allowed && pkt[0] != packetOK {
+							t.Fatalf("selection failed: %x", pkt)
+						}
+						if !tc.allowed && (pkt[0] != packetERR || binary.LittleEndian.Uint16(pkt[1:3]) != 1049 || bytes.Contains(pkt, []byte("testdb"))) {
+							t.Fatalf("unexpected database error: %x", pkt)
+						}
+					}
+				}
+				if name == "quit" || name == "database_selection" {
 					if err := peer.sendPacket(client, []byte{comQuit}, 0); err != nil {
 						t.Fatal(err)
 					}
@@ -101,6 +145,9 @@ func TestOrdinarySessionLifecycle(t *testing.T) {
 				}
 			}
 			err := <-done
+			if !rejected && name != "disconnect_during_auth" && h.sess.Snapshot().Database != "brightcart_prod" {
+				t.Fatal("visible session database did not survive connection and selection")
+			}
 			if (err != nil) != (rejected || name == "disconnect_during_auth") {
 				t.Fatalf("Run error=%v", err)
 			}

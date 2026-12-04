@@ -43,7 +43,7 @@ func (h *Handler) authenticatePrincipal() (err error) {
 				Database: h.sess.Database, AuthMethod: h.authMethod, Success: err == nil})
 		}
 	}()
-	if h.sess.Database != "testdb" {
+	if h.sess.Database != visibleDatabase() {
 		return errors.New("authentication failed")
 	}
 	if err = h.sendToClient(&pgproto3.AuthenticationSASL{AuthMechanisms: []string{"SCRAM-SHA-256"}}); err != nil {

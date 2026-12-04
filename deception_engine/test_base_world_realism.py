@@ -19,7 +19,7 @@ from schema_loader import SchemaLoader
 class BaseWorldFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.loader = SchemaLoader()
+        cls.loader = SchemaLoader(default_schema="hr")
         cls.generator = DataGenerator()
         cls.tables = cls.loader.get_all_tables("hr")
         cls.employee_count = cls.generator.generate_count(

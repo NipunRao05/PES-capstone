@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 
+REPORT_NAMES = ('private', 'admin', 'other', 'infrastructure', 'budget', 'backup', 'reboot')
 REQUIRED_PRIVATE={'disk_secrets_resources','containerd_data_root','container_health','deployment_provenance','runtime_observability','egress_resources',
     'redis_redpanda','backend_hr','postgres_origin','mysql_origin','evidence_export','reboot_retained_state','steady_host_firewall'}
 
@@ -62,9 +63,9 @@ def validate(paths,deployment_id):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--deployment-id',required=True)
-    for name in ('private','admin','other','infrastructure','budget','backup','reboot'):p.add_argument('--'+name,type=Path,required=True)
+    for name in REPORT_NAMES:p.add_argument('--'+name,type=Path,required=True)
     p.add_argument('--output',type=Path,required=True);a=p.parse_args()
-    try:report=validate({name:getattr(a,name) for name in ('private','admin','other','infrastructure','budget','backup','reboot')},a.deployment_id)
+    try:report=validate({name:getattr(a,name) for name in REPORT_NAMES},a.deployment_id)
     except Exception as exc:report={'status':'NOT_READY','error_category':type(exc).__name__}
     with a.output.open('x') as out:json.dump(report,out,indent=2)
     print(json.dumps(report));return int(report['status']!='PASS')

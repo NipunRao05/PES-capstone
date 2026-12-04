@@ -37,16 +37,17 @@ def page(kind):
 
 def main(protocol="postgres"):
     boundary=page("application")["snapshot_max_sequence"]
-    from configuration import load
+    from configuration import active_world, load
     values=load()[3]
+    database=active_world()['settings']['database_name']
     driver="""import json,sys
 values=json.load(sys.stdin)
 if values['protocol']=='postgres':
  import psycopg
- connection=psycopg.connect(host='pgproxy',port=15432,user='postgres',dbname='testdb',password=values['password'],connect_timeout=5,autocommit=True)
+ connection=psycopg.connect(host='pgproxy',port=15432,user='postgres',dbname=values['database'],password=values['password'],connect_timeout=5,autocommit=True)
 else:
  import pymysql
- connection=pymysql.connect(host='mysqlproxy',port=13306,user='proxyuser',database='testdb',password=values['password'],connect_timeout=5,read_timeout=5,autocommit=True)
+ connection=pymysql.connect(host='mysqlproxy',port=13306,user='proxyuser',database=values['database'],password=values['password'],connect_timeout=5,read_timeout=5,autocommit=True)
 with connection.cursor() as cursor:
  cursor.execute('select version()');print(cursor.fetchone()[0])
 connection.close()
@@ -57,7 +58,7 @@ connection.close()
         'capstone-main-sandbox-replay-engine:runtime-v1','-B','-c',driver]
     password=values['PG_DECOY_PASSWORD' if protocol=='postgres' else 'MYSQL_DECOY_PASSWORD']
     result=subprocess.run(command,
-        input=json.dumps({'protocol':protocol,'password':password}),capture_output=True,text=True,timeout=15)
+        input=json.dumps({'protocol':protocol,'database':database,'password':password}),capture_output=True,text=True,timeout=15)
     assert result.returncode==0, "Controlled database authentication/query failed"
     assert all(field not in result.stdout for field in ("_correlation","query_execution_id","application_id","decision_id"))
     deadline=time.monotonic()+25

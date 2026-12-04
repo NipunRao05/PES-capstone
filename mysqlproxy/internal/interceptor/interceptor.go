@@ -16,6 +16,7 @@ import (
 	"hash/fnv"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +38,7 @@ type QueryCorrelation struct {
 }
 
 type QueryEvent struct {
+	WireResult
 	WorldID      string `json:"world_id,omitempty"`
 	WorldVersion int    `json:"world_version,omitempty"`
 	QueryCorrelation
@@ -69,6 +71,7 @@ type QueryEvent struct {
 
 // QueryOutcome is attached only after a deterministic result is known.
 type QueryOutcome struct {
+	WireResult
 	QueryCorrelation
 	PostReturnExplorationDepth int
 	Verified                   bool
@@ -80,6 +83,18 @@ type QueryOutcome struct {
 	DeceptionProfile           string
 	IsTrap                     bool
 	SQLState                   string
+}
+
+// WireResult carries optional observations for completed responses. Nil counts
+// mean the writer did not measure that field; a pointer to zero is evidence.
+type WireResult struct {
+	ClientVisibleResult    string `json:"client_visible_result,omitempty"`
+	ResultRowsSent         *int   `json:"result_rows_sent,omitempty"`
+	RowsAffected           *int   `json:"rows_affected,omitempty"`
+	SimulatedEffect        string `json:"simulated_effect,omitempty"`
+	TouchedRelation        string `json:"touched_relation,omitempty"`
+	PreDropLogicalRowCount *int   `json:"pre_drop_logical_row_count,omitempty"`
+	FixtureContact         string `json:"fixture_contact,omitempty"`
 }
 
 // ─── Interceptor ─────────────────────────────────────────────────────────────
@@ -131,10 +146,14 @@ func (i *Interceptor) InterceptTextQuery(sess *session.Session, sql string) {
 func (i *Interceptor) InterceptTextQueryOutcome(sess *session.Session, sql string, outcome QueryOutcome) {
 	sql = principal.Redact(sql)
 	sql = CleanTextQuery(sql)
+	if lower := strings.ToLower(strings.TrimSpace(sql)); strings.HasPrefix(lower, "insert") && strings.Contains(lower, "recover_your_data") {
+		sql = "INSERT INTO RECOVER_YOUR_DATA /* submitted values redacted */"
+	}
 	snap := sess.Snapshot()
 	normalized := NormalizeSQL(sql)
 	i.emit(QueryEvent{
-		WorldID: os.Getenv("HONEYPOT_WORLD_ID"), WorldVersion: activeWorldVersion(),
+		WireResult: outcome.WireResult,
+		WorldID:    os.Getenv("HONEYPOT_WORLD_ID"), WorldVersion: activeWorldVersion(),
 		SessionID:                  snap.ID,
 		Context:                    snap.Context,
 		PostReturnExplorationDepth: outcome.PostReturnExplorationDepth,
@@ -471,7 +490,11 @@ func removeComments(s string) string {
 }
 
 func activeWorldVersion() int {
-	if os.Getenv("HONEYPOT_WORLD_ID") == "hr_base_v1" {
+	worldID := os.Getenv("HONEYPOT_WORLD_ID")
+	if version, err := strconv.Atoi(os.Getenv("HONEYPOT_WORLD_VERSION")); worldID != "" && err == nil && version > 0 {
+		return version
+	}
+	if worldID == "hr_base_v1" {
 		return 1
 	}
 	return 0

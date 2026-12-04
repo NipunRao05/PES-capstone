@@ -33,6 +33,62 @@ class ConfigurationTests(unittest.TestCase):
         for service in model['services'].values():
             self.assertTrue(set(service.get('depends_on',{})) <= model['services'].keys())
 
+    def test_demo_dashboard_links_to_private_evidence_and_labels_disabled_features(self):
+        flags, policy, obs, _, compose = self.load()
+        name = 'grafana/dashboards/demo_overview.json'
+        artifacts = c.render(flags, policy, obs, compose)
+        dashboard = artifacts[name]
+        self.assertEqual(dashboard['uid'], 'nexora-demo')
+        self.assertLessEqual(len(dashboard['panels']), 5)
+        content = dashboard['panels'][-1]['options']['content']
+        self.assertIn('http://127.0.0.1:8011/operator/sessions', content)
+        self.assertIn('Disabled future features', content)
+        self.assertIn('grafana/dashboards/operations_overview.json', artifacts)
+        from dashboard import make_demo_dashboard
+        dashboard = make_demo_dashboard({**flags, 'analysis.evidence_store': False})
+        self.assertIn('Evidence Store is disabled', dashboard['panels'][-1]['options']['content'])
+        self.assertNotIn('honeypot_query_outcomes_total', str(dashboard))
+
+    def test_investigation_preserves_six_visible_columns_and_retained_event_navigation(self):
+        artifacts = self.model()
+        dashboard = artifacts['grafana/dashboards/investigation.json']
+        panel = next(item for item in dashboard['panels'] if item['title'] == 'Recorded SQL')
+        columns = [column['text'] for column in panel['targets'][0]['columns']]
+        self.assertEqual(columns, ['Time', 'Operation', 'Target', 'SQL Statement', 'Outcome', 'Response', 'Event ID'])
+        overrides = {item['matcher']['options']: item['properties'] for item in panel['fieldConfig']['overrides']}
+        self.assertIn({'id': 'custom.hidden', 'value': True}, overrides['Event ID'])
+        self.assertIn('var-event=', str(overrides['Response']))
+        self.assertEqual(panel['targets'][0]['columns'][0]['type'], 'timestamp_epoch')
+        self.assertEqual({item['title'] for item in dashboard['links'] if item['title'] != 'Return to Session Explorer'},
+                         {'Security Overview', 'Session Explorer', 'Session Investigation', 'Platform Health', 'Scaling Analytics'})
+
+    def test_brightcart_world_is_wired_to_both_proxy_events_and_engine_persona(self):
+        services = self.model()['compose.yaml']['services']
+        for name in ('pgproxy', 'mysqlproxy'):
+            environment = services[name]['environment']
+            self.assertEqual(environment['HONEYPOT_WORLD_ID'], 'brightcart_retail_v1')
+            self.assertEqual(environment['HONEYPOT_WORLD_VERSION'], '1')
+            self.assertEqual(environment['DECEPTION_DATABASE'], 'brightcart_prod')
+        self.assertEqual(services['postgres']['environment']['POSTGRES_DB'], 'testdb')
+        self.assertEqual(services['mysql']['environment']['MYSQL_DATABASE'], 'testdb')
+        self.assertEqual(services['deception-engine']['environment']['DECEPTION_HOSTNAME'], 'brightcart-db-01')
+
+    def test_visible_alias_can_change_without_changing_world_or_backends(self):
+        flags, policy, obs, _, compose = self.load()
+        world = c.active_world()
+        world['settings']['database_name'] = 'fictional_office'
+        with patch.object(c, 'read_yaml', side_effect=lambda name: (
+                world if name == 'deception_engine/schemas/brightcart_retail.yaml' else self.read_yaml(name))):
+            services = c.render(flags, policy, obs, compose)['compose.yaml']['services']
+            for service in ('pgproxy', 'mysqlproxy'):
+                self.assertEqual(services[service]['environment']['DECEPTION_DATABASE'], 'fictional_office')
+                self.assertEqual(services[service]['environment']['HONEYPOT_WORLD_ID'], 'brightcart_retail_v1')
+            world['settings']['database_name'] = 'unsafe.name'
+            with self.assertRaisesRegex(c.ConfigError, 'settings.database_name'):
+                c.active_world()
+        self.assertEqual(services['postgres']['environment']['POSTGRES_DB'], 'testdb')
+        self.assertEqual(services['mysql']['environment']['MYSQL_DATABASE'], 'testdb')
+
     def test_prometheus_has_no_nested_read_only_mounts(self):
         service=self.model()['compose.yaml']['services']['prometheus']
         destinations=[mount.split(':')[1] for mount in service['volumes']]

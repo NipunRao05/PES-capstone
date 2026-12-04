@@ -85,6 +85,26 @@ verification, independent cloud API auditing or permission to publish. Review ra
 evidence, source authenticity and any remaining operator-only gates too. Do not
 relabel synthetic unit-test PASS fixtures as deployment evidence.
 
+## Phase 1.5 launcher controls
+
+`NEXORA_EXPOSURE_MODE=local` is the default for both a laptop and the existing
+private Azure service. `cloud-public` selects only the two ordinary proxy
+publications, IPv4 ports 3306 and 5432. `config-status` previews either selection
+offline. A public `compose up` or `compose restart` needs a separate
+`--public-gate` argument **before** `compose`. Supply the existing validator's
+fresh mode-0600 PASS receipt for the same deployment and run. The launcher
+checks the archived private launch manifest and current source identity, then
+applies the normal strict deployment preflight. `prepare` cannot materialize a
+public model. Public proxy containers have no daemon restart policy, so a host
+reboot cannot resume them through Docker's automatic restart alone.
+
+Keep the current Azure installer and systemd service private. A separately
+approved public release still needs a reviewed effective host firewall and NSG,
+the receipts above and an explicit operator startup. The Terraform NSG switch
+does not change the Docker exposure selection. The private bootstrap's firewall
+continues to deny public ingress. A mode change requires container recreation
+through a full, reviewed launcher `compose up`.
+
 ## Explicit stop conditions
 
 No public release if disk/marker/key/root fallback is possible, backend privileges

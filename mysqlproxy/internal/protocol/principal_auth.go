@@ -14,7 +14,7 @@ import (
 func (h *Handler) authenticatePrincipal() error {
 	var result principal.Reply
 	err := errors.New("authentication failed")
-	if h.authMethod == "mysql_native_password" && h.sess.Database == "testdb" {
+	if h.authMethod == "mysql_native_password" && h.sess.Database == visibleDatabase() {
 		err = principal.Call(context.Background(), "native-auth", map[string]interface{}{
 			"session_id": h.sess.ID, "username": h.sess.Username,
 			"salt":       base64.StdEncoding.EncodeToString(h.principalAuthSalt),
@@ -56,10 +56,11 @@ func (h *Handler) servePrincipalQuery(ctx context.Context, sql string) error {
 		h.sess.SetTransactionStatus(result.TxStatus != "I", true)
 	}
 	var err error
+	var wire interceptor.WireResult
 	if result.Mode == "fake" && result.CommandTag != "" {
 		err = h.principalOK(0)
 	} else {
-		err = h.sendMySQLDeceptionResult(&result.deceptionDecisionResponse)
+		wire, err = h.sendMySQLDeceptionResult(&result.deceptionDecisionResponse)
 	}
 	if err != nil {
 		return err
@@ -70,7 +71,7 @@ func (h *Handler) servePrincipalQuery(ctx context.Context, sql string) error {
 		code = fmt.Sprintf("mysql_%d", result.ErrorCode)
 		state = result.SQLState
 	}
-	h.emitTextQueryOutcome(principal.Redact(sql), interceptor.QueryOutcome{Verified: true, Success: result.Mode == "fake",
+	h.emitTextQueryOutcome(principal.Redact(sql), interceptor.QueryOutcome{WireResult: wire, Verified: true, Success: result.Mode == "fake",
 		Authority: "deception", ErrorCode: code, SQLState: state, TransactionState: h.mysqlTransactionState(),
 		StrategyID: result.StrategyID, DeceptionProfile: result.Profile, IsTrap: result.IsTrap, PostReturnExplorationDepth: result.Depth})
 	return nil
@@ -96,7 +97,15 @@ func (h *Handler) principalLoop(ctx context.Context) error {
 			return nil
 		case comQuery:
 			h.beginQuery()
-			err = h.servePrincipalQuery(ctx, cleanMySQLQueryPayload(pkt[1:]))
+			sql := cleanMySQLQueryPayload(pkt[1:])
+			used, useErr := h.handleUse(sql)
+			if used {
+				err = useErr
+			} else {
+				err = h.servePrincipalQuery(ctx, sql)
+			}
+		case comInitDB:
+			_, err = h.selectVisibleDatabase(string(pkt[1:]))
 		case comPing:
 			err = h.principalOK(0)
 		default:

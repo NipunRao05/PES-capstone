@@ -1,7 +1,6 @@
 # Run and check the local honeypot
 
-Verified on this Windows checkout on **2026-10-16**. The stack is currently
-running. PostgreSQL/MySQL login, physical SQL/state, virtual-principal persistence,
+The **2026-10-16** Windows verification covered PostgreSQL/MySQL login, physical SQL/state, virtual-principal persistence,
 monitoring queries and log delivery passed the checks in VERIFICATION_RESULTS.md.
 This runbook is for the deterministic local configuration, not cloud deployment.
 
@@ -37,12 +36,25 @@ Expect CONFIGURATION VALID and deterministic_rule_based. Future AI, MITRE,
 learning, steering and intervention features remain disabled. The full feature
 and dependency reference is CONFIGURATION.md.
 
+Leave `NEXORA_EXPOSURE_MODE` unset or set it to `local`. `config-status` shows
+the resolved host publications. All are on `127.0.0.1` in local mode, including
+ordinary MySQL/PostgreSQL and the separate operator-validation ports 13306 and
+15432. The cloud-public preview and startup gate are documented in
+`AZURE_SECURITY_GATE.md`.
+
 Keep your existing .env. Its database passwords were aligned with the existing
 local accounts during this verification, with your approval. No data volumes were
 deleted and the principal HMAC was preserved. Do not copy .env.example over it.
 Do not change a password in .env alone: an initialized database retains its old
 account password. Grafana also retains its initialized admin account. Keep local
 credentials private and do not commit .env or .runtime.
+
+If the launcher reports a missing or invalid `DECEPTIVE_PRINCIPAL_HMAC_SECRET`,
+recover the original value from the authorized private backup for this data set.
+A process variable of the same name overrides the `.env` entry. If that override
+is stale and the file contains the original key, clear the override in your
+shell. Keep the original key to preserve the lookup IDs of existing `fake_`
+principals.
 
 ## 3. Build and start
 
@@ -56,8 +68,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Startup failed; inspect the reported error.' }
 
 Use this launcher instead of direct docker compose up. It generates the matching
 Compose/Prometheus/Grafana files and removes obsolete containers from this same
-project, preserving named volumes. Re-run up after changing canonical YAML; a
-restart does not apply a changed environment or feature selection.
+project, preserving named volumes. Re-run a full `compose up` after changing
+exposure. Compose restart reuses stored bindings and the launcher refuses a
+restart if those bindings differ from the selected configuration.
 
 The redpanda-init container exiting successfully is normal. Long-running services
 should be Up; sandbox databases should become healthy. Allow roughly 30 seconds
@@ -90,8 +103,12 @@ alone does not prove database authentication; the next checks exercise real logi
 | Prometheus targets | http://127.0.0.1:9096/targets — all enabled targets should be UP |
 | Evidence readiness | http://127.0.0.1:8011/readyz |
 | Replay readiness | http://127.0.0.1:8012/readyz |
-| PostgreSQL proxy | 127.0.0.1:5432, database testdb, seeded user postgres |
-| MySQL proxy | 127.0.0.1:3306, database testdb, seeded admin root or app user proxyuser |
+| PostgreSQL proxy | 127.0.0.1:5432, database `brightcart_prod`, seeded user `postgres` |
+| MySQL proxy | 127.0.0.1:3306, database `brightcart_prod`, seeded admin `root` or app user `proxyuser` |
+
+The active world manifest supplies the database name for both proxies and the
+private validation listeners. The restricted backend connections still select
+the initialized physical database `testdb`.
 
 Proxy ports above are defaults; respect PGPROXY_HOST_PORT / MYSQLPROXY_HOST_PORT
 if you change them. Use the matching private .env password. These are controlled

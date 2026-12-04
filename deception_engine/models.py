@@ -26,6 +26,7 @@ class DecisionRequest:
     request_started_at: Optional[str] = None
     traffic_origin: str = "unknown"
     deployment_manifest_id: Optional[str] = None
+    query_raw: Optional[str] = None
 
 
 @dataclass
@@ -35,8 +36,12 @@ class DecisionResponse:
     rows:        list[dict] = field(default_factory=list)
     count:       Optional[int] = None
     affected_rows: Optional[int] = None
+    simulated_effect: Optional[str] = None
+    pre_drop_logical_row_count: Optional[int] = None
+    fixture_contact: Optional[str] = None
     columns:     list[str] = field(default_factory=list)
     column_types: list[str] = field(default_factory=list)
+    source_table: str = ""  # Validated relation for base-column wire metadata.
     tables:      list[str] = field(default_factory=list)   # for SHOW TABLES
     databases:   list[str] = field(default_factory=list)   # for SHOW DATABASES
     latency_ms:  int = 0

@@ -1,5 +1,5 @@
 """
-mutation_store.py — Per-session in-memory mutation state.
+mutation_store.py — Per-session Redis mutation state.
 
 When an attacker runs INSERT/UPDATE/DELETE, the changes are stored
 in Redis for the duration of the session. Subsequent SELECT queries
@@ -27,7 +27,11 @@ log = logging.getLogger(__name__)
 
 REDIS_KEY_PREFIX = "mutation:"
 REDIS_TX_KEY_PREFIX = "mutation-tx:"
+CATALOG_PREFIX = "mutation-catalog:"
+LEASE_PREFIX = "mutation-lease:"
 REDIS_TTL_SECONDS = 4 * 60 * 60
+MAX_CATALOG_NAMES = 64
+MAX_ROW_STATE_BYTES = 256 * 1024
 
 
 class MutationStore:
@@ -39,9 +43,58 @@ class MutationStore:
     def __init__(self, redis_client: redis.Redis):
         self._redis = redis_client
 
+    def catalog(self, session_id: str) -> dict:
+        """Ordinary connection catalog. Principal promotion scans only mutation:<sid>:*."""
+        raw = self._redis.get(CATALOG_PREFIX + session_id)
+        lease_key = LEASE_PREFIX + session_id
+        renewed = self._redis.get(lease_key)
+        now = time.time()
+        if renewed and now - float(renewed) >= REDIS_TTL_SECONDS // 4:
+            # A busy connection can outlive the TTL of an individually idle table.
+            keys = list(self._redis.scan_iter(self._pattern(session_id), count=200))
+            with self._redis.pipeline(transaction=True) as pipe:
+                for key in [*keys, CATALOG_PREFIX + session_id, REDIS_TX_KEY_PREFIX + session_id]:
+                    pipe.expire(key, REDIS_TTL_SECONDS)
+                pipe.setex(lease_key, REDIS_TTL_SECONDS, str(now))
+                pipe.execute()
+        return json.loads(raw) if raw else {}
+
+    def set_relation(
+        self, session_id: str, table: str, definition: dict | None, *, keep_tombstone: bool = True,
+    ) -> None:
+        """Replace the definition and remove the prior incarnation's rows in one EXEC."""
+        if principal_seed.get():
+            raise ValueError("Transient catalog is restricted to ordinary connections")
+        relations = self.catalog(session_id)
+        if definition is None and not keep_tombstone:
+            relations.pop(table, None)
+        else:
+            relations[table] = definition
+        if len(relations) > MAX_CATALOG_NAMES:
+            raise ValueError("Session table limit reached")
+        self._start_lease(session_id)
+        with self._redis.pipeline(transaction=True) as pipe:
+            if relations:
+                pipe.setex(CATALOG_PREFIX + session_id, REDIS_TTL_SECONDS, json.dumps(relations))
+            else:
+                pipe.delete(CATALOG_PREFIX + session_id)
+            pipe.delete(self._key(session_id, table))
+            pipe.execute()
+
+    def _start_lease(self, session_id: str) -> None:
+        if not principal_seed.get() and not self._redis.get(LEASE_PREFIX + session_id):
+            self._redis.setex(LEASE_PREFIX + session_id, REDIS_TTL_SECONDS, str(time.time()))
+
+    def _save_rows(self, session_id: str, key: str, state: dict) -> None:
+        data = json.dumps(state)
+        if not principal_seed.get() and len(data) > MAX_ROW_STATE_BYTES:
+            raise ValueError("Session table mutation limit reached")
+        self._start_lease(session_id)
+        self._redis.setex(key, REDIS_TTL_SECONDS, data)
+
     def record_insert(
         self, session_id: str, table_name: str, row: dict,
-        transaction_active: bool = False,
+        transaction_active: bool = False, *, id_column: str | None = None,
     ) -> None:
         """Record an INSERT operation for a session."""
         key = self._key(session_id, table_name)
@@ -50,42 +103,28 @@ class MutationStore:
                 self._capture_transaction_table(session_id, table_name)
             raw = self._redis.get(key)
             state = json.loads(raw) if raw else self._empty_state()
+            if id_column is not None:
+                row_id = row[id_column]
+                # The caller checked uniqueness in the effective view. Any
+                # previous incarnation of this key was deleted by this session.
+                state["inserts"] = [r for r in state["inserts"] if r.get(id_column) != row_id]
+                for group in ("updates", "deletes"):
+                    state[group] = [r for r in state[group] if r.get("row_id") != row_id]
             state["inserts"].append(row)
             state["count_delta"] += 1
             state["last_modified"] = time.time()
-            self._redis.setex(key, REDIS_TTL_SECONDS, json.dumps(state))
+            self._save_rows(session_id, key, state)
         except Exception as e:
-            if principal_seed.get():
-                raise
             log.error("MutationStore record_insert failed: %s", e)
+            raise
 
     def record_delete(
         self, session_id: str, table_name: str, where_clause: str,
         row_id: int | None = None, transaction_active: bool = False,
     ) -> None:
         """Record a DELETE operation. Decrements count_delta."""
-        key = self._key(session_id, table_name)
-        try:
-            if transaction_active:
-                self._capture_transaction_table(session_id, table_name)
-            raw = self._redis.get(key)
-            state = json.loads(raw) if raw else self._empty_state()
-            already_deleted = row_id is not None and any(
-                item.get("row_id") == row_id
-                for item in state.get("deletes", []) if isinstance(item, dict)
-            )
-            if not already_deleted:
-                state["deletes"].append({
-                    "where": where_clause, "row_id": row_id, "ts": time.time(),
-                })
-                if row_id is not None:
-                    state["count_delta"] -= 1
-            state["last_modified"] = time.time()
-            self._redis.setex(key, REDIS_TTL_SECONDS, json.dumps(state))
-        except Exception as e:
-            if principal_seed.get():
-                raise
-            log.error("MutationStore record_delete failed: %s", e)
+        self._record_changes(session_id, table_name, transaction_active,
+                             deletes=[{"where": where_clause, "row_id": row_id}])
 
     def record_update(
         self, session_id: str, table_name: str, set_clause: str, where_clause: str,
@@ -93,25 +132,37 @@ class MutationStore:
         transaction_active: bool = False,
     ) -> None:
         """Record an UPDATE operation."""
+        self._record_changes(session_id, table_name, transaction_active, updates=[{
+            "set": set_clause, "where": where_clause, "row_id": row_id, "assignments": assignments or {},
+        }])
+
+    def record_matched_rows(self, session_id, table_name, transaction_active, *, deleted=(), updated=None):
+        """Apply every row matched by a statement in one overlay write."""
+        self._record_changes(
+            session_id, table_name, transaction_active,
+            deletes=[{"where": "", "row_id": row_id} for row_id in deleted],
+            updates=[{"set": "", "where": "", "row_id": row_id, "assignments": assignments}
+                     for row_id, assignments in (updated or {}).items()],
+        )
+
+    def _record_changes(self, session_id, table_name, transaction_active, *, deletes=(), updates=()):
         key = self._key(session_id, table_name)
-        try:
-            if transaction_active:
-                self._capture_transaction_table(session_id, table_name)
-            raw = self._redis.get(key)
-            state = json.loads(raw) if raw else self._empty_state()
-            state["updates"].append({
-                "set": set_clause,
-                "where": where_clause,
-                "row_id": row_id,
-                "assignments": assignments or {},
-                "ts": time.time(),
-            })
-            state["last_modified"] = time.time()
-            self._redis.setex(key, REDIS_TTL_SECONDS, json.dumps(state))
-        except Exception as e:
-            if principal_seed.get():
-                raise
-            log.error("MutationStore record_update failed: %s", e)
+        if transaction_active:
+            self._capture_transaction_table(session_id, table_name)
+        raw = self._redis.get(key)
+        state = json.loads(raw) if raw else self._empty_state()
+        now = time.time()
+        deleted_ids = {item.get("row_id") for item in state["deletes"] if isinstance(item, dict)}
+        for change in deletes:
+            row_id = change["row_id"]
+            if row_id is None or row_id not in deleted_ids:
+                state["deletes"].append({**change, "ts": now})
+                if row_id is not None:
+                    deleted_ids.add(row_id)
+                    state["count_delta"] -= 1
+        state["updates"].extend({**change, "ts": now} for change in updates)
+        state["last_modified"] = now
+        self._save_rows(session_id, key, state)
 
     def get_count_delta(self, session_id: str, table_name: str) -> int:
         """
@@ -126,7 +177,7 @@ class MutationStore:
                 state = json.loads(raw)
                 value = state.get("count_delta", 0)
                 return int(value)
-        except Exception as e:
+        except (ValueError, TypeError) as e:
             if principal_seed.get():
                 raise
             log.error("MutationStore get_count_delta failed: %s", e)
@@ -146,20 +197,20 @@ class MutationStore:
                 rows = state.get("inserts", [])
                 if isinstance(rows, list):
                     return [r for r in rows if isinstance(r, dict)]
-        except Exception as e:
+        except (ValueError, TypeError) as e:
             if principal_seed.get():
                 raise
             log.error("MutationStore get_inserted_rows failed: %s", e)
         return []
 
     def apply_rows(
-        self, session_id: str, table_name: str, rows: list[dict]
+        self, session_id: str, table_name: str, rows: list[dict], *, id_column: str = "id",
     ) -> list[dict]:
         """Apply bounded structured UPDATE/DELETE overlays to materialized rows."""
         try:
             raw = self._redis.get(self._key(session_id, table_name))
             state = json.loads(raw) if raw else self._empty_state()
-        except Exception as e:
+        except (ValueError, TypeError) as e:
             if principal_seed.get():
                 raise
             log.error("MutationStore apply_rows failed to load state: %s", e)
@@ -170,18 +221,17 @@ class MutationStore:
             for item in state.get("deletes", []) if isinstance(item, dict)
             and item.get("row_id") is not None
         }
-        updates = [
-            item for item in state.get("updates", [])
-            if isinstance(item, dict) and item.get("row_id") is not None
-        ]
+        updates = {}
+        for item in state.get("updates", []):
+            if isinstance(item, dict) and isinstance(item.get("row_id"), int):
+                updates.setdefault(item["row_id"], []).append(item)
         result: list[dict] = []
         for source in rows:
             row = dict(source)
-            if row.get("id") in deleted_ids:
+            row_id = row.get(id_column)
+            if row_id in deleted_ids:
                 continue
-            for update in updates:
-                if row.get("id") != update.get("row_id"):
-                    continue
+            for update in updates.get(row_id, ()):
                 for column, operation in update.get("assignments", {}).items():
                     if not isinstance(operation, dict):
                         continue
@@ -222,21 +272,16 @@ class MutationStore:
     def has_mutations(self, session_id: str, table_name: str) -> bool:
         """Returns True if any mutations exist for this session + table."""
         key = self._key(session_id, table_name)
-        try:
-            return self._redis.exists(key) > 0
-        except Exception:
-            if principal_seed.get():
-                raise
-            return False
+        return self._redis.exists(key) > 0
 
     def cleanup_session(self, session_id: str) -> None:
         """Remove all mutation state for a session."""
         try:
-            pattern = REDIS_KEY_PREFIX + session_id + ":*"
-            keys = list(self._redis.scan_iter(pattern, count=200))
+            keys = list(self._redis.scan_iter(self._pattern(session_id), count=200))
             if keys:
                 self._redis.delete(*keys)
             self._redis.delete(REDIS_TX_KEY_PREFIX + session_id)
+            self._redis.delete(CATALOG_PREFIX + session_id, LEASE_PREFIX + session_id)
         except Exception as e:
             if principal_seed.get():
                 raise
@@ -246,6 +291,11 @@ class MutationStore:
 
     def _key(self, session_id: str, table_name: str) -> str:
         return f"{REDIS_KEY_PREFIX}{session_id}:{table_name}"
+
+    @staticmethod
+    def _pattern(session_id: str) -> str:
+        literal = "".join("\\" + c if c in "\\*?[]" else c for c in session_id)
+        return REDIS_KEY_PREFIX + literal + ":*"
 
     def _capture_transaction_table(self, session_id: str, table_name: str) -> None:
         """Capture a table overlay once, immediately before its first tx mutation."""

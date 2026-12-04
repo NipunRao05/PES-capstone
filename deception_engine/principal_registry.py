@@ -106,7 +106,7 @@ class PrincipalRegistry:
                 "timestamp": now(), "protocol": record["protocol"], "principal_id": record["principal_id"],
                 "principal_origin": ORIGIN, **extra}
 
-    def command(self, body):
+    def command(self, body, *, database):
         self.require_enabled()
         protocol, username, sid = body["protocol"], body["username"], body["session_id"]
         if body.get("transaction_active"):
@@ -124,7 +124,10 @@ class PrincipalRegistry:
             password = re.fullmatch(r"ALTER USER " + target + r" IDENTIFIED BY '([^']+)'", sql, re.I)
             disable = re.fullmatch(r"ALTER USER " + target + r" ACCOUNT LOCK", sql, re.I)
             drop = re.fullmatch(r"DROP USER " + target, sql, re.I)
-            grant = re.fullmatch(r"GRANT (SELECT(?:, ?(?:INSERT|UPDATE|DELETE))*) ON testdb[.]\* TO " + target, sql, re.I)
+            grant = re.fullmatch(
+                rf"GRANT (SELECT(?:, ?(?:INSERT|UPDATE|DELETE))*) ON {re.escape(database)}[.]\* TO " + target,
+                sql, re.I,
+            )
         else:
             create = re.fullmatch(r"CREATE (?:USER " + target + r"(?: WITH)?|ROLE " + target + r" LOGIN) PASSWORD '([^']+)'", sql, re.I)
             password = re.fullmatch(r"ALTER (?:USER|ROLE) " + target + r"(?: WITH)? PASSWORD '([^']+)'", sql, re.I)

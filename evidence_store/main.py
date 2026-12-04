@@ -13,14 +13,16 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from html import escape
 from typing import Any
+from urllib.parse import urlencode
 
 import redis
 import requests
 from fastapi import FastAPI, HTTPException, Query, Request
 from kafka import KafkaConsumer
 from pydantic import BaseModel, Field
-from fastapi.responses import Response
+from fastapi.responses import HTMLResponse, Response
 from prometheus_client import Gauge, generate_latest, CONTENT_TYPE_LATEST
 import telemetry
 from research_metadata import metadata as research_metadata
@@ -174,6 +176,33 @@ def safe_nonnegative_int(value: Any, default: int = 0) -> int:
     if not math.isfinite(number) or number < 0:
         return default
     return int(number)
+
+
+def mysql_wire_result(payload: dict[str, Any]) -> dict[str, Any]:
+    if payload.get("outcome_verified") is not True:
+        return {}
+    result = {}
+    kind = payload.get("client_visible_result")
+    if kind not in ("ok", "error", "result_set") or (kind == "error") == (payload.get("success") is True):
+        return result
+    result["client_visible_result"] = kind
+    relation = payload.get("touched_relation")
+    if isinstance(relation, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9$]{0,63}", relation):
+        result["touched_relation"] = relation
+    count_field = {"result_set": "result_rows_sent", "ok": "rows_affected"}.get(kind)
+    if count_field:
+        count = payload.get(count_field)
+        if type(count) is int and 0 <= count <= 2**63-1:
+            result[count_field] = count
+    effect = payload.get("simulated_effect")
+    if kind == "ok" and payload.get("authority") == "deception" and effect in ("relation_created", "relation_dropped", "row_inserted"):
+        result["simulated_effect"] = effect
+        before = payload.get("pre_drop_logical_row_count")
+        if effect == "relation_dropped" and type(before) is int and 0 <= before <= 2**63-1:
+            result["pre_drop_logical_row_count"] = before
+        if effect == "row_inserted" and payload.get("fixture_contact") == "recover@example.invalid":
+            result["fixture_contact"] = "recover@example.invalid"
+    return result
 
 
 def safe_json(value: str | None, default: Any) -> Any:
@@ -447,6 +476,7 @@ class EvidenceRepository:
 
         if topic in {"mysql-query-events", "pg-query-events"}:
             response = {
+                **(mysql_wire_result(payload) if topic == "mysql-query-events" else {}),
                 "outcome_verified": payload.get("outcome_verified") is True,
                 "success": payload.get("success") is True,
                 "authority": bounded_text(payload.get("authority"), 32).lower(),
@@ -1107,6 +1137,10 @@ def readyz() -> dict[str, Any]:
     }
 
 
+from console import install as install_security_console
+install_security_console(app, require_runtime)
+
+
 @app.get("/evidence/session/{session_id}")
 def get_evidence(session_id: str) -> dict[str, Any]:
     record = require_runtime().repository.get_session(session_id)
@@ -1119,6 +1153,54 @@ def get_evidence(session_id: str) -> dict[str, Any]:
 def list_evidence(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
     sessions = require_runtime().repository.list_sessions(limit)
     return {"count": len(sessions), "sessions": sessions}
+
+
+@app.get("/operator/sessions", response_class=HTMLResponse)
+def operator_sessions(session_id: str = Query(default="", max_length=128)) -> HTMLResponse:
+    def label(value):
+        return escape(str(value)) if value is not None and value != "" else "Unavailable"
+
+    repository = require_runtime().repository
+    title = "Retained sessions"
+    if session_id:
+        session = get_evidence(session_id)
+        title = f"Session {session_id}"
+        summary = " · ".join(label(session.get(field)) for field in (
+            "protocol", "user_attempted", "database_attempted", "traffic_origin",
+        ))
+        rows = []
+        for event in session.get("queries", []):
+            response = event.get("response", {})
+            verified = response.get("outcome_verified") is True
+            outcome = ("Success" if response.get("success") else "Error") if verified else "Unverified"
+            rows.append((event.get("timestamp"), event.get("event_id"), event.get("database"),
+                         event.get("query_normalized") or event.get("query_raw"), outcome,
+                         response.get("authority") if verified else None,
+                         response.get("error_code") or response.get("sqlstate")))
+        heading = (f'<p><a href="/operator/sessions">All retained sessions</a></p><p>{summary}</p>'
+                   '<p>Response source is reported by the proxy. A deception response does not establish a physical database change.</p>')
+        columns = ("Timestamp", "Event ID", "Database", "Sanitized SQL", "Outcome", "Response source", "Error")
+        content = ("<table><thead><tr>" + "".join(f"<th scope='col'>{column}</th>" for column in columns)
+                   + "</tr></thead><tbody>" + "".join("<tr>" + "".join(f"<td>{label(value)}</td>" for value in row)
+                   + "</tr>" for row in rows) + "</tbody></table>") if rows else "<p>No retained query events for this session.</p>"
+    else:
+        heading = "<p>Recent retained sessions. Select a session to see its sanitized query timeline.</p>"
+        links = []
+        for session in repository.list_sessions(20):
+            identity = session["session_id"]
+            url = escape(urlencode({"session_id": identity}))
+            context = " · ".join(label(session.get(field)) for field in (
+                "protocol", "traffic_origin", "last_seen",
+            ))
+            links.append(f'<li><a href="?{url}">{label(identity)}</a> · {context}</li>')
+        content = "<ul>" + "".join(links) + "</ul>" if links else "<p>No retained sessions.</p>"
+    return HTMLResponse(
+        f'<!doctype html><html lang="en"><meta charset="utf-8"><title>{escape(title)}</title>'
+        '<style>body{font:16px system-ui;margin:2rem;line-height:1.5}table{border-collapse:collapse}'
+        'th,td{text-align:left;vertical-align:top;padding:.5rem;border-bottom:1px solid #888;overflow-wrap:anywhere}</style>'
+        f'<main><h1>{escape(title)}</h1>{heading}{content}</main></html>',
+        headers={"Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"},
+    )
 
 
 @app.post("/evidence/session/{session_id}/strategy-outcomes")

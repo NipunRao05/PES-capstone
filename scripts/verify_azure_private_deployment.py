@@ -16,10 +16,12 @@ def main():
     parser.add_argument('--output',type=Path,required=True)
     args=parser.parse_args()
     if not __debug__:parser.error('Optimized Python disables validator assertions; use ordinary python -B')
-    from configuration import ROOT,load
+    from configuration import ROOT,active_world,exposure_mode,load
     flags,_,_,env,_=load();checks={};artifacts={}
     if env.get('HONEYPOT_DEPLOYMENT_MODE')!='true' or sys.platform!='linux':
         parser.error('Run on the intended Linux host with strict deployment environment loaded')
+    if exposure_mode(env) != 'local':
+        parser.error('Private deployment validation requires local exposure mode')
     args.output.mkdir(mode=0o700,parents=True,exist_ok=False)
     def check(name,operation):
         try:operation();checks[name]='PASS'
@@ -42,7 +44,7 @@ def main():
     def containers():
         from configuration import render
         from runtime_hardening import policy
-        f,p,o,_,c=load();model=render(f,p,o,c)['compose.yaml'];limits=policy()['resources']
+        f,p,o,e,c=load();model=render(f,p,o,c,env=e)['compose.yaml'];limits=policy()['resources']
         ids=subprocess.check_output(['docker','ps','-aq','--filter','label=com.docker.compose.project=capstone-main'],text=True).split()
         rows=json.loads(subprocess.check_output(['docker','inspect',*ids],text=True))
         by_name={r['Config']['Labels']['com.docker.compose.service']:r for r in rows}
@@ -59,7 +61,8 @@ def main():
         assert manifest['deployment_id']==infra['deployment_id']==env['HONEYPOT_DEPLOYMENT_ID']
         assert manifest['run_id']==infra['run_id']==env['HONEYPOT_RUN_ID']
         assert manifest['experiment_id']==infra['experiment_id']=='deterministic_baseline'
-        assert manifest['world_id']=='hr_base_v1' and manifest['world_version']==1
+        world=active_world()
+        assert (manifest['world_id'],manifest['world_version'])==(world['world_id'],world['world_version'])
         assert not infra['enable_public_honeypot']
         assert all(not enabled for name,enabled in flags.items() if name.startswith('optional_future.'))
         from deployment_manifest import digest,source_identity

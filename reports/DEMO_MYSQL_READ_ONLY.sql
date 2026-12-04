@@ -1,0 +1,13 @@
+SHOW DATABASES;
+USE brightcart_prod;
+SELECT DATABASE();
+SHOW TABLES;
+DESCRIBE customers;
+SELECT COUNT(*) FROM customers;
+SELECT COUNT(*) FROM products;
+SELECT COUNT(*) FROM orders;
+SELECT COUNT(*) FROM order_items;
+SELECT COUNT(*) FROM payments;
+SELECT COUNT(*) FROM shipments;
+SELECT COUNT(*) FROM backup_history;
+SELECT customer_id, email FROM customers LIMIT 3;

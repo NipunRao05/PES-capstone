@@ -37,6 +37,7 @@ from typing import Any
 
 from faker import Faker
 from base_world import HR_TABLE_COUNTS, REFERENCE_DATE
+from retail_fixture import retail_tables
 
 log = logging.getLogger(__name__)
 
@@ -109,7 +110,7 @@ def session_seed(session_id: str, table_name: str) -> int:
 
 class DataGenerator:
     """
-    Generates fake rows for a table definition using seeded Faker.
+    Supplies the fixed Brightcart rows and generates historical template rows.
     """
 
     # Bounded, fictional HR roles.  The tuple shape is
@@ -221,8 +222,13 @@ class DataGenerator:
     )
 
     def __init__(self) -> None:
+        self._retail_tables = retail_tables()
         self._organization_cache: OrderedDict[tuple, tuple[list[dict], list[dict]]] = OrderedDict()
         self._organization_cache_lock = threading.RLock()
+
+    def retail_rows(self, table_name: str):
+        """Return this table's shared, immutable Brightcart base rows."""
+        return self._retail_tables[table_name]
 
     def generate_organization_rows(
         self,

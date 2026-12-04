@@ -25,7 +25,6 @@ services:
       DECEPTION_MYSQL_VERSION_COMMENT: "MySQL Community Server - GPL"
       DECEPTION_MYSQL_VERSION:         "8.0.45"
       DECEPTION_POSTGRES_SERVER_VERSION: "16.13"
-      DECEPTION_DATABASE: "testdb"
       DECEPTION_SCHEMA: "public"
       DECEPTION_PORT:            "3306"
     depends_on:

@@ -21,6 +21,7 @@ import (
 func TestPrincipalRunDisconnectCleanup(t *testing.T) {
 	for _, ending := range []string{"terminate", "eof", "failed_eof", "auth_failure"} {
 		t.Run(ending, func(t *testing.T) {
+			t.Setenv("DECEPTION_DATABASE", "brightcart_prod")
 			calls := make(chan string, 16)
 			ids := make(chan string, 16)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +67,7 @@ func TestPrincipalRunDisconnectCleanup(t *testing.T) {
 			go func() { done <- h.Run(context.Background()); proxyClient.Close() }()
 			front := pgproto3.NewFrontend(pgproto3.NewChunkReader(client), client)
 			if err := front.Send(&pgproto3.StartupMessage{ProtocolVersion: 196608,
-				Parameters: map[string]string{"user": "fake_fixture", "database": "testdb"}}); err != nil {
+				Parameters: map[string]string{"user": "fake_fixture", "database": "brightcart_prod"}}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := front.Receive(); err != nil {

@@ -16,6 +16,7 @@ from world_commitments import Commitments, Fact, FIELD
 from query_replay import replay
 
 principal_seed = ContextVar("principal_seed", default="")
+COMMITMENT_PREFIX = "testdb."  # Stable storage identifier for pre-existing relation facts.
 
 
 def failure(error):
@@ -54,7 +55,7 @@ def install(app, api):
             if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", sid):
                 raise PrincipalError("Invalid session")
             if action == "command":
-                return success(**reg.command(body))
+                return success(**reg.command(body, database=api.visible_database_name()))
             if action == "scram-start":
                 return reg.start_scram(body)
             if action == "scram-finish":
@@ -109,10 +110,11 @@ def observe(reg, api, body):
     candidates = body.get("observation_candidates")
     if not isinstance(candidates, list) or not 1 <= len(candidates) <= 8:
         raise PrincipalError("Invalid observations")
-    schema = api._schema_loader.schema_for_database("testdb")
+    schema = api._schema_loader.schema_for_database(api.visible_database_name())
     facts = []
     for subject in candidates:
-        if not isinstance(subject, str) or not subject.startswith("testdb.") or not api._schema_loader.get_table(schema, subject[7:]):
+        if (not isinstance(subject, str) or not subject.startswith(COMMITMENT_PREFIX)
+                or not api._schema_loader.get_table(schema, subject.removeprefix(COMMITMENT_PREFIX))):
             raise PrincipalError("Invalid observations")
         facts.append(Fact("relation", subject, "exists", True))
     with reg.lock(binding["key"]):
@@ -141,8 +143,8 @@ def observation_candidates(api, sql, result):
         return []
     match = re.fullmatch(r"select\s+(?:\*|[a-z_][a-z0-9_]*(?:\s*,\s*[a-z_][a-z0-9_]*)*)\s+from\s+"
         r"([a-z_][a-z0-9_]{0,62})(?:\s+where\s+id\s*=\s*\d+)?(?:\s+limit\s+\d+)?", sql.lower())
-    if match and api._schema_loader.get_table(api._schema_loader.schema_for_database("testdb"), match[1]):
-        return ["testdb." + match[1]]
+    if match and api._schema_loader.get_table(api._schema_loader.schema_for_database(api.visible_database_name()), match[1]):
+        return [COMMITMENT_PREFIX + match[1]]
     return []
 
 
@@ -283,7 +285,7 @@ async def query(reg, api, request, body):
                         "request_started_at": body.get("request_started_at"),
                         "traffic_origin":body.get("traffic_origin","unknown"),
                         "deployment_manifest_id":body.get("deployment_manifest_id"),
-                        "username": record["username"], "database": "testdb", "deception_level": 1,
+                        "username": record["username"], "database": api.visible_database_name(), "deception_level": 1,
                         "transaction_state": "in_transaction" if transaction.active else "idle"})
                     result = json.loads(response.body)
                 except HTTPException:

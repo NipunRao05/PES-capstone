@@ -1,9 +1,8 @@
 """
 schema_loader.py — Loads YAML schema definitions and provides table lookups.
 
-All three industry schemas (HR, Finance, CRM) are loaded at startup.
-The active schema for a session is determined by the database name
-in the connection's event stream.
+The active demo schema is fixed at startup. Historical templates remain
+loadable for regression tests and offline use.
 """
 
 from __future__ import annotations
@@ -12,28 +11,11 @@ import logging
 from pathlib import Path
 
 import yaml
+from base_world import ACTIVE_WORLD, SCHEMAS_DIR
 
 log = logging.getLogger(__name__)
 
-SCHEMAS_DIR = Path(__file__).parent / "schemas"
-
-# Map database names (or prefixes) → schema file
-DATABASE_TO_SCHEMA = {
-    "hr":          "hr",
-    "hr_prod":     "hr",
-    "hr_production": "hr",
-    "finance":     "finance",
-    "finance_prod": "finance",
-    "finance_production": "finance",
-    "crm":         "crm",
-    "crm_prod":    "crm",
-    "crm_production": "crm",
-    # Default fallback
-    "testdb":      "hr",
-    "production":  "hr",
-}
-
-DEFAULT_SCHEMA = "hr"
+DEFAULT_SCHEMA = ACTIVE_WORLD["schema"]
 
 # PostgreSQL information_schema data_type values derived from the same YAML
 # column types that drive row generation.  A column may override this with an
@@ -75,8 +57,9 @@ class SchemaLoader:
       - schema_for_database(db_name) → schema name string
     """
 
-    def __init__(self, schemas_dir: Path | None = None):
+    def __init__(self, schemas_dir: Path | None = None, *, default_schema: str = DEFAULT_SCHEMA):
         self._dir = schemas_dir or SCHEMAS_DIR
+        self._default_schema = default_schema
         # schema_name → {tables: {table_name → table_def}}
         self._schemas: dict[str, dict] = {}
         self._load_all()
@@ -95,12 +78,11 @@ class SchemaLoader:
                 log.error("Failed to load schema %s: %s", path, e)
 
     def schema_for_database(self, db_name: str) -> str:
-        """Return schema name for a given database name."""
-        if not db_name:
-            return DEFAULT_SCHEMA
-        # HR v1 is the sole approved baseline. Other templates remain loadable
-        # for offline research; a client-controlled database cannot select them.
-        return DEFAULT_SCHEMA
+        """Return the configured schema regardless of the client database name."""
+        return self._default_schema
+
+    def database_name(self) -> str:
+        return self._schemas[self._default_schema]["settings"]["database_name"]
 
     def get_table(self, schema_name: str, table_name: str) -> dict | None:
         """Return the table definition dict, or None if not found."""
@@ -206,6 +188,8 @@ class SchemaLoader:
                 precision = int(column.get("numeric_precision", 12))
                 scale = int(column.get("numeric_scale", 2))
                 mysql_type = f"decimal({precision},{scale})"
+            if sql_type == "character varying" and "character_maximum_length" in column:
+                mysql_type = f"varchar({int(column['character_maximum_length'])})"
             rows.append({
                 "Field": column["name"],
                 "Type": mysql_type,

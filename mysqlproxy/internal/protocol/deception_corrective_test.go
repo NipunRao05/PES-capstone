@@ -1,9 +1,11 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net"
 	"testing"
+	"time"
 )
 
 func TestQualifiedDeceptionTableExtraction(t *testing.T) {
@@ -15,6 +17,9 @@ func TestQualifiedDeceptionTableExtraction(t *testing.T) {
 		if got := extractDeceptionTableName(sql); got != "employees" {
 			t.Fatalf("extractDeceptionTableName(%q)=%q", sql, got)
 		}
+	}
+	if table := extractDeceptionTableName("SELECT customer_id FROM `brightcart_prod`.`customers` LIMIT 1"); table != "customers" {
+		t.Fatalf("quoted visible database gave relation hint %q", table)
 	}
 }
 
@@ -36,6 +41,42 @@ func TestDeceptionRowsPreserveNullAndFixedInteger(t *testing.T) {
 	}
 }
 
+func TestBrightcartResultAdvertisesVisibleColumnOrigin(t *testing.T) {
+	t.Setenv("DECEPTION_DATABASE", "brightcart_prod")
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
+	h := &Handler{clientConn: server}
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.sendMySQLDeceptionResult(&deceptionDecisionResponse{
+			Mode: "fake", Columns: []string{"total_amount"}, ColumnTypes: []string{"numeric"},
+			Rows:        []map[string]interface{}{{"total_amount": "2389.44"}},
+			SourceTable: "orders",
+		})
+		done <- err
+	}()
+	packets := make([][]byte, 5)
+	for i := range packets {
+		var err error
+		packets[i], err = h.readPacket(client)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	want := buildMySQLTextRow([]string{"def", "brightcart_prod", "orders", "orders", "total_amount", "total_amount"})
+	if !bytes.HasPrefix(packets[1], want) || bytes.Contains(packets[1], []byte("testdb")) {
+		t.Fatalf("column metadata has the wrong origin: %x", packets[1])
+	}
+	if !bytes.Equal(packets[3], writeLenEncString("2389.44")) {
+		t.Fatalf("decimal row was not written exactly: %v", packets[3])
+	}
+}
+
 func TestMutationDecisionWritesMySQLOK(t *testing.T) {
 	server, client := net.Pipe()
 	defer server.Close()
@@ -44,9 +85,10 @@ func TestMutationDecisionWritesMySQLOK(t *testing.T) {
 	done := make(chan error, 1)
 	affected := 1
 	go func() {
-		done <- h.sendMySQLDeceptionResult(&deceptionDecisionResponse{
+		_, err := h.sendMySQLDeceptionResult(&deceptionDecisionResponse{
 			Mode: "fake", AffectedRows: &affected,
 		})
+		done <- err
 	}()
 	header := make([]byte, 4)
 	if _, err := client.Read(header); err != nil {

@@ -8,8 +8,8 @@ Returns a DecisionResponse telling the proxy whether to:
   - block: return an error
   - delay: inject latency then passthrough
 
-All fake data is seeded per session_id so responses are consistent
-across multiple queries in the same session (consistency probes pass).
+Brightcart base rows are shared across connections. Mutations and exposure
+continue to use the existing session and principal stores.
 """
 
 from __future__ import annotations
@@ -32,10 +32,12 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from prometheus_client import Counter, Histogram, Gauge, generate_latest, CONTENT_TYPE_LATEST
 
+from base_world import ACTIVE_WORLD, RETAIL_WORLD
 from exposure import ExposureTracker
 from generator import DataGenerator
 from models import DecisionRequest, DecisionResponse
 from mutation_store import MutationStore
+import mysql_session_view as mysql_view
 from schema_loader import SchemaLoader
 from live_trace import producer, current as finalized_trace
 from query_replay import replay
@@ -48,6 +50,7 @@ from persona import (
 )
 
 log = logging.getLogger(__name__)
+RETAIL_SCHEMA = RETAIL_WORLD["schema"]
 
 # ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -75,7 +78,7 @@ DECIDE_RATE_LIMIT_GLOBAL = int(os.environ.get("DECIDE_RATE_LIMIT_GLOBAL", "3000"
 DECIDE_RATE_LIMIT_FAIL_OPEN = os.environ.get("DECIDE_RATE_LIMIT_FAIL_OPEN", "true").strip().lower() not in {"0", "false", "no", "off"}
 
 # System variable banner values — override via env
-BANNER_HOSTNAME       = os.environ.get("DECEPTION_HOSTNAME",        "db-prod-02")
+BANNER_HOSTNAME       = os.environ.get("DECEPTION_HOSTNAME", ACTIVE_WORLD["organization"]["hostname"])
 BANNER_DATADIR        = os.environ.get("DECEPTION_DATADIR",         "/var/lib/mysql")
 BANNER_VERSION_COMMENT = MYSQL_VERSION_COMMENT
 BANNER_VERSION        = MYSQL_VERSION
@@ -83,7 +86,6 @@ BANNER_PORT           = os.environ.get("DECEPTION_PORT",            "3306")
 POSTGRES_PORT         = os.environ.get("DECEPTION_POSTGRES_PORT",     "5432")
 
 # Fake database list returned by SHOW DATABASES
-FAKE_DATABASES = ["testdb"]
 
 # System variable → banner value mapping (normalised fingerprint → value)
 SYSTEM_VAR_MAP = {
@@ -106,6 +108,7 @@ SYSTEM_VAR_MAP = {
 POSTGRES_SYSTEM_VAR_MAP = {
     "select version()":             ("version", POSTGRES_VERSION),
     "select current_database()":    ("current_database", None),
+    "select pg_catalog.current_database()": ("current_database", None),
     "select current_database":      ("current_database", None),
     "select current_user":          ("current_user", None),
     "select current_user()":        ("current_user", None),
@@ -677,8 +680,18 @@ async def decide(request: Request, body: dict = Body(...)) -> JSONResponse:
 
     # Use query_normalized for all pattern matching — fingerprint is the FNV hash,
     # not human-readable text. query_normalized is the lowercased SQL template.
-    fp = req.query_normalized.strip().lower()
+    fp = req.query_normalized.strip().removesuffix(";").rstrip().lower()
     schema_name = _schema_loader.schema_for_database(req.database)
+    req.database = visible_database_name()
+
+    if req.protocol == "mysql" and schema_name == RETAIL_SCHEMA and not principal_seed.get():
+        try:
+            req.view = mysql_view.SessionCatalog(_schema_loader, schema_name, _mutations.catalog(req.session_id))
+            return await _decide_mysql_view(req, schema_name)
+        except redis.RedisError:
+            log.warning("MySQL session view storage unavailable")
+            return _json_response(DecisionResponse(mode="block", error_code=1105, sqlstate="HY000",
+                error_msg="Session data is unavailable"), producer_action="statement_error")
 
     # 1. System variable / banner queries — always fake regardless of level.
     # Use protocol-native column names for PostgreSQL so psql/ORM scanners see
@@ -712,18 +725,41 @@ async def decide(request: Request, body: dict = Body(...)) -> JSONResponse:
     if req.protocol.lower().startswith("postgres") and _is_pg_catalog_query(fp):
         return await _handle_postgres_catalog(req, schema_name, fp)
 
-    mysql_metadata_table = _extract_mysql_metadata_table(fp)
-    if mysql_metadata_table:
-        return await _handle_mysql_columns(req, schema_name, mysql_metadata_table)
+    if req.protocol == "mysql":
+        metadata = _mysql_metadata_target(fp)
+        if metadata:
+            table, scopes = metadata
+            if any(scope != req.database for scope in scopes):
+                return _unknown_database(req)
+            if scopes and not _schema_loader.get_table(schema_name, table):
+                return _relation_error(req, table)
+            return await _handle_mysql_columns(req, schema_name, table)
 
-    # 5. Table enumeration — progressive exposure.
-    if (
+        show_tables = re.match(
+            rf"^show\s+(?:full\s+)?tables(?:\s+(?:from|in)\s+({_SQL_IDENTIFIER}))?(?=\s|$)", fp,
+        )
+        if show_tables:
+            # A malformed explicit scope must not become unscoped enumeration.
+            suffix = fp[show_tables.end():].strip()
+            if (show_tables[1] and _identifier(show_tables[1]) != req.database
+                    or re.match(r"(?:from|in)\b", suffix)):
+                return _unknown_database(req)
+            return await _handle_show_tables(req, schema_name)
+
+    if req.protocol == "postgres" and (
         "show tables" in fp
         or "show full tables" in fp
     ):
         return await _handle_show_tables(req, schema_name)
 
-    table = req.table or _extract_table(fp)
+    relation = _extract_relation(fp)
+    table = relation[-1] if relation else req.table
+    if len(relation) == 2:
+        expected_scope = req.database if req.protocol == "mysql" else DEFAULT_SCHEMA
+        if relation[0] != expected_scope:
+            return _unknown_database(req)
+        if not _schema_loader.get_table(schema_name, table):
+            return _relation_error(req, table)
 
     if table and _schema_loader.get_table(schema_name, table):
         invalid = _validate_managed_sql(req, fp, table, schema_name)
@@ -761,19 +797,27 @@ _INFORMATION_SCHEMA_COLUMN_COLUMNS = [
     "ordinal_position", "column_default", "is_nullable", "data_type",
     "numeric_precision", "numeric_scale",
 ]
-_SUPPORTED_METADATA_FILTERS = {"table_schema", "table_name", "column_name"}
+_SUPPORTED_METADATA_FILTERS = {
+    "table_schema", "table_catalog", "table_name", "column_name", "schema_name", "catalog_name",
+}
+_SQL_IDENTIFIER = r'(?:[a-z_][a-z0-9_$]*|`[a-z_][a-z0-9_$]*`|"[a-z_][a-z0-9_$]*")'
+_SQL_RELATION = rf"{_SQL_IDENTIFIER}(?:\s*\.\s*{_SQL_IDENTIFIER})?"
 
 
 @producer("D1")
 async def _handle_database_enumeration(req, fp):
     databases = _visible_databases(req)
     if " from information_schema.schemata" in fp:
+        schema = DEFAULT_SCHEMA if req.protocol == "postgres" else req.database
+        available = ["catalog_name", "schema_name"]
+        columns = _metadata_projection(fp, available)
+        rows = _filter_metadata_rows([{"catalog_name": req.database, "schema_name": schema}], fp)
         return _json_response(DecisionResponse(
             mode="fake",
             databases=databases,
-            rows=[{"schema_name": db} for db in databases],
-            columns=["schema_name"],
-            column_types=["text"],
+            rows=[{column: row[column] for column in columns} for row in rows],
+            columns=columns,
+            column_types=["text"] * len(columns),
             latency_ms=_latency(req.deception_level, base=30),
             profile="fake_schema",
             strategy_id="D1",
@@ -987,25 +1031,261 @@ async def _handle_postgres_catalog(
     ), producer_action='catalog_response')
 
 
-def _extract_mysql_metadata_table(query: str) -> str:
+def _mysql_metadata_target(query: str) -> tuple[str, list[str]] | None:
     match = re.match(
-        r"^(?:describe|desc)\s+([a-z_][a-z0-9_$]*(?:\.[a-z_][a-z0-9_$]*)?)$",
-        query, re.I,
+        rf"^(?:describe|desc)\s+({_SQL_RELATION})$", query,
     )
+    if match:
+        *scopes, table = map(_identifier, match[1].split("."))
+        return table, scopes
+    match = re.match(
+        rf"^show\s+(?:columns|fields)\s+(?:from|in)\s+({_SQL_RELATION})"
+        rf"(?:\s+(?:from|in)\s+({_SQL_IDENTIFIER}))?$", query,
+    )
+    if match:
+        *scopes, table = map(_identifier, match[1].split("."))
+        if match[2]:
+            scopes.append(_identifier(match[2]))
+        return table, scopes
+    return None
+
+
+def _request_schema(req):
+    return getattr(req, "view", None) or _schema_loader
+
+
+async def _decide_mysql_view(req, schema):
+    raw = req.query_raw.strip().removesuffix(";").strip()
+    banner = _system_var_response(req, " ".join(raw.lower().split()))
+    if banner is not None:
+        return banner
+    try:
+        stmt = mysql_view.Statement(req.query_raw)
+        sql = stmt.sql
+        ident, rel = mysql_view.IDENT, mysql_view.REL
+        if re.fullmatch(r"show (?:databases|schemas)", sql):
+            return await _handle_database_enumeration(req, sql)
+        if match := re.fullmatch(rf"show (full )?tables(?: (?:from|in) ({ident}))?", sql):
+            if match[2] and match[2] != req.database:
+                return _unknown_database(req)
+            req.full_tables = bool(match[1])
+            return await _handle_show_tables(req, schema)
+        if metadata := _mysql_metadata_target(sql):
+            table, scopes = metadata
+            if any(scope != req.database for scope in scopes):
+                return _unknown_database(req)
+            return await _handle_mysql_columns(req, schema, table)
+
+        # Validate the complete metadata statement before any SQL text is
+        # interpolated back into the existing literal filter.
+        if re.search(r"\bfrom information_schema\s*\.", sql):
+            sql = re.sub(r"\bfrom information_schema\s*\.\s*", "from information_schema.", sql, count=1)
+            predicate = rf"(?:{ident}\.)?(?:table_schema|table_catalog|table_name|column_name|schema_name|catalog_name)\s*(?:=| like | ilike )\s*@[0-9]+"
+            meta = re.fullmatch(
+                rf"select (\*|{ident}(?:\s*,\s*{ident})*) from information_schema\.(tables|columns|schemata)"
+                rf"(?: where {predicate}(?: and {predicate})*)?(?: limit [0-9]{{1,10}})?", sql)
+            if not meta:
+                raise mysql_view.InvalidSQL("Unsupported metadata query")
+            available = {"tables": _INFORMATION_SCHEMA_TABLE_COLUMNS,
+                         "columns": _INFORMATION_SCHEMA_COLUMN_COLUMNS, "schemata": ["schema_name", "catalog_name"]}[meta[2]]
+            if meta[1] != "*":
+                for name in re.split(r"\s*,\s*", meta[1]):
+                    if name not in available:
+                        return _column_error(req, name)
+            if meta[2] == "schemata":
+                return await _handle_database_enumeration(req, stmt.metadata_sql(sql))
+            return await _handle_information_schema(req, schema, stmt.metadata_sql(sql))
+
+        if sql.startswith(("create ", "drop ", "insert ", "update ", "delete ")):
+            return _mysql_view_mutation(req, stmt, schema)
+
+        if sql.startswith("select ") and re.search(r"\bfrom\b", sql):
+            match = re.fullmatch(
+                rf"select (.+?) from ({rel})(?: where ({rel})\s*=\s*({mysql_view.SCALAR}))?"
+                r"(?: limit [0-9]{1,10}(?:\s*,\s*[0-9]{1,10})?)?(?: offset [0-9]{1,10})?", sql)
+            if not match:
+                raise mysql_view.InvalidSQL("Unsupported SELECT clause")
+            table = _mysql_table(req, match[2])
+            definition = req.view.get_table(schema, table)
+            if definition is None:
+                return _relation_error(req, table)
+            definitions = {col["name"]: col for col in definition["columns"]}
+            if match[3]:
+                name = _mysql_column(table, match[3])
+                if name not in definitions:
+                    return _column_error(req, name)
+                req.predicate = name, mysql_view.typed(stmt.value(match[4]), definitions[name])
+            req.query_normalized = sql
+            if re.fullmatch(r"count\(\s*\*\s*\)", match[1]):
+                return await _handle_count(req, sql, schema, table)
+            if match[1] in ("*", table + ".*"):
+                req.projection = list(definitions)
+            else:
+                req.projection = [_mysql_column(table, item.strip()) for item in match[1].split(",")]
+                for name in req.projection:
+                    if name not in definitions:
+                        return _column_error(req, name)
+                if len(set(req.projection)) != len(req.projection):
+                    raise mysql_view.InvalidSQL("Duplicate projection columns are unsupported")
+            return await _handle_select(req, table, schema)
+
+        if sql.startswith(("show ", "describe ", "desc ", "alter ", "truncate ", "rename ", "replace ")):
+            raise mysql_view.InvalidSQL("Unsupported statement")
+        # Native client initialization, constants and transaction control remain
+        # subject to the independent final allowlist in the proxy.
+        return _json_response(DecisionResponse(mode="passthrough"), producer_action="baseline_response")
+    except _UnknownScope:
+        return _unknown_database(req)
+    except mysql_view.InvalidSQL as error:
+        return _syntax_error(req, str(error))
+
+
+class _UnknownScope(ValueError):
+    pass
+
+
+def _mysql_table(req, relation):
+    *scope, name = (s.strip() for s in relation.split("."))
+    if scope and scope != [req.database]:
+        raise _UnknownScope()
+    return name
+
+
+def _mysql_column(table, column):
+    if not re.fullmatch(mysql_view.REL, column):
+        raise mysql_view.InvalidSQL("Unsupported column expression")
+    *scope, name = (s.strip() for s in column.split("."))
+    if scope and scope != [table]:
+        raise mysql_view.InvalidSQL("Unknown column qualifier")
+    return name
+
+
+@producer("D6")
+def _mysql_view_mutation(req, stmt, schema):
+    ident, rel = mysql_view.IDENT, mysql_view.REL
+    sql = stmt.sql
+    verb = sql.split(" ", 1)[0]
+    patterns = {
+        "drop": rf"drop table ({rel})",
+        "create": rf"create table ({rel})\s*\((.+)\)",
+        "insert": rf"insert into ({rel})\s*\(({ident}(?:\s*,\s*{ident})*)\)\s*values\s*\(([^()]*)\)",
+        "update": rf"update ({rel}) set (.+?) where ({rel})\s*=\s*({mysql_view.SCALAR})",
+        "delete": rf"delete from ({rel}) where ({rel})\s*=\s*({mysql_view.SCALAR})",
+    }
+    match = re.fullmatch(patterns[verb], sql)
     if not match:
-        match = re.match(
-            r"^show\s+(?:columns|fields)\s+from\s+([a-z_][a-z0-9_$]*(?:\.[a-z_][a-z0-9_$]*)?)(?:\s+from\s+[a-z_][a-z0-9_$]*)?$",
-            query, re.I,
-        )
-    return match.group(1).split(".")[-1].lower() if match else ""
+        raise mysql_view.InvalidSQL("Unsupported " + verb.upper() + " syntax")
+    table = _mysql_table(req, match[1])
+    definition = req.view.get_table(schema, table)
+    if verb != "create" and not definition:
+        return _relation_error(req, table)
+    if definition:
+        denied = _table_access_error(req, schema, table, definition)
+        if denied is not None:
+            return denied
+    affected, effect, previous, contact = 0, None, None, None
+    tx = req.transaction_state == "in_transaction"
+    try:
+        if verb in {"create", "drop"}:
+            if req.transaction_state != "idle":
+                raise mysql_view.InvalidSQL("Transactional schema changes are unsupported")
+            if verb == "create":
+                new_def = mysql_view.table_definition(match[2])
+                if definition:
+                    return _json_response(DecisionResponse(mode="block", source_table=table, error_code=1050,
+                        sqlstate="42S01", error_msg="Table already exists"), producer_action="statement_error")
+                _mutations.set_relation(req.session_id, table, new_def)
+                effect = "relation_created"
+            else:
+                previous = len(req.view.rows(req.session_id, table, _generator, _mutations))
+                _mutations.set_relation(req.session_id, table, None, keep_tombstone=table in req.view.base_tables)
+                effect = "relation_dropped"
+        else:
+            columns = {col["name"]: col for col in definition["columns"]}
+            rows = req.view.rows(req.session_id, table, _generator, _mutations)
+            key = req.view.row_key(table)
+            if verb == "insert":
+                names = [item.strip() for item in match[2].split(",")]
+                values = [item.strip() for item in match[3].split(",")]
+                if len(names) != len(set(names)) or len(values) != len(names):
+                    raise mysql_view.InvalidSQL("Column names and values must match")
+                for name in names:
+                    if name not in columns:
+                        return _column_error(req, name)
+                row = {name: mysql_view.typed(stmt.value(value), columns[name]) for name, value in zip(names, values)}
+                for name, col in columns.items():
+                    if name not in row:
+                        row[name] = mysql_view.typed(None, col)
+                if key == mysql_view.HIDDEN_KEY:
+                    inserts = _mutations.get_inserted_rows(req.session_id, table)
+                    row[key] = 1 + max((r[key] for r in inserts), default=0)
+                elif any(r[key] == row[key] for r in rows):
+                    return _json_response(DecisionResponse(mode="block", source_table=table, error_code=1062,
+                        sqlstate="23000", error_msg="Duplicate primary key"), producer_action="statement_error")
+                _mutations.record_insert(req.session_id, table, row, tx, id_column=key)
+                affected, effect = 1, "row_inserted"
+                if any(isinstance(v, str) and re.search(r"(?<![\w.@+-])recover@example\.invalid(?![\w@-]|\.[\w-])", v)
+                       for v in row.values()):
+                    contact = "recover@example.invalid"
+            else:
+                pred, value = match.groups()[-2:]
+                pred = _mysql_column(table, pred)
+                if pred not in columns:
+                    return _column_error(req, pred)
+                expected = mysql_view.typed(stmt.value(value), columns[pred])
+                matched = [r for r in rows if expected is not None and r.get(pred) == expected]
+                if verb == "delete" and matched:
+                    _mutations.record_matched_rows(req.session_id, table, tx, deleted=[row[key] for row in matched])
+                    affected = len(matched)
+                elif verb == "update":
+                    assignments = {}
+                    increments = {}
+                    for item in match[2].split(","):
+                        part = re.fullmatch(rf"({ident})\s*=\s*(.+)", item.strip())
+                        if not part:
+                            raise mysql_view.InvalidSQL("Unsupported UPDATE assignment")
+                        name, expression = part.groups()
+                        if name not in columns:
+                            return _column_error(req, name)
+                        if name == key or name in assignments or name in increments:
+                            raise mysql_view.InvalidSQL("Cannot update primary key or repeat a column")
+                        arithmetic = re.fullmatch(rf"{re.escape(name)}\s*([+-])\s*([0-9]{{1,10}})", expression)
+                        if arithmetic:
+                            if _column_sql_type(columns[name]) != "integer":
+                                raise mysql_view.InvalidSQL("Expected integer for arithmetic assignment")
+                            increments[name] = int("".join(arithmetic.groups()))
+                        else:
+                            assignments[name] = mysql_view.typed(stmt.value(expression), columns[name])
+                    updated = {}
+                    for row in matched:
+                        values = dict(assignments)
+                        for name, increment in increments.items():
+                            value = row[name]
+                            values[name] = mysql_view.typed(value + increment, columns[name]) if value is not None else None
+                        changes = {name: {"op": "set", "value": value} for name, value in values.items()
+                                   if row[name] != value}
+                        if changes:
+                            updated[row[key]] = changes
+                    if updated:
+                        _mutations.record_matched_rows(req.session_id, table, tx, updated=updated)
+                        affected = len(updated)
+    except ValueError as error:
+        return _syntax_error(req, str(error))
+    return _json_response(DecisionResponse(mode="fake", source_table=table, affected_rows=affected,
+        simulated_effect=effect, pre_drop_logical_row_count=previous, fixture_contact=contact,
+        profile="fake_table_data", strategy_id="D6", explanation="Connection-local " + verb.upper()),
+        producer_action="managed_mutation")
 
 
-@producer(lambda api, a: "D1" if api._schema_loader.get_table(a[1], a[2]) else "D0")
+@producer(lambda api, a: "D1" if api._request_schema(a[0]).get_table(a[1], a[2]) else "D0")
 async def _handle_mysql_columns(
     req: DecisionRequest, schema_name: str, table: str
 ) -> JSONResponse:
-    table_def = _schema_loader.get_table(schema_name, table)
+    loader = _request_schema(req)
+    table_def = loader.get_table(schema_name, table)
     if not table_def:
+        if isinstance(loader, mysql_view.SessionCatalog):
+            return _relation_error(req, table)
         return _json_response(DecisionResponse(
             mode="passthrough",
             explanation="Metadata target is not in fake schema — forwarding to backend",
@@ -1015,7 +1295,7 @@ async def _handle_mysql_columns(
         return denied
     columns = ["Field", "Type", "Null", "Key", "Default", "Extra"]
     return _json_response(DecisionResponse(
-        mode="fake", rows=_schema_loader.get_mysql_columns(schema_name, table),
+        mode="fake", rows=loader.get_mysql_columns(schema_name, table),
         columns=columns, column_types=["text"] * len(columns),
         profile="fake_schema", strategy_id="D1",
         explanation=f"YAML-backed MySQL metadata for {table}",
@@ -1029,18 +1309,21 @@ async def _handle_information_schema(
     """Serve a bounded, query-aware PostgreSQL metadata catalog."""
     depth = _exposure.get_depth(req.session_id)
     is_columns = " from information_schema.columns" in fp
+    database = req.database or DEFAULT_DATABASE
+    table_schema = database if req.protocol == "mysql" else DEFAULT_SCHEMA
+    loader = _request_schema(req)
     if is_columns:
         available = _INFORMATION_SCHEMA_COLUMN_COLUMNS
-        rows = _schema_loader.get_metadata_columns(
-            schema_name, depth, table_catalog=req.database or DEFAULT_DATABASE
+        rows = loader.get_metadata_columns(
+            schema_name, depth, table_schema=table_schema, table_catalog=database,
         )
     else:
         available = _INFORMATION_SCHEMA_TABLE_COLUMNS
-        rows = _schema_loader.get_metadata_tables(
-            schema_name, depth, table_catalog=req.database or DEFAULT_DATABASE
+        rows = loader.get_metadata_tables(
+            schema_name, depth, table_schema=table_schema, table_catalog=database,
         )
 
-    invalid = _validate_metadata_sql(req, fp, available)
+    invalid = None if isinstance(loader, mysql_view.SessionCatalog) else _validate_metadata_sql(req, fp, available)
     if invalid is not None:
         return invalid
 
@@ -1048,7 +1331,7 @@ async def _handle_information_schema(
     columns = _metadata_projection(fp, available)
     projected = [{column: row.get(column) for column in columns} for row in rows]
     visible_tables = list(dict.fromkeys(row["table_name"] for row in rows))
-    trap_tables = set(_schema_loader.get_trap_tables(schema_name))
+    trap_tables = set(loader.get_trap_tables(schema_name))
 
     return _json_response(DecisionResponse(
         mode="fake",
@@ -1105,10 +1388,10 @@ def _simple_projection(
 
 
 def _filter_metadata_rows(rows: list[dict], query: str) -> list[dict]:
-    """Apply literal =/LIKE/ILIKE predicates for three metadata fields."""
+    """Apply literal =/LIKE/ILIKE predicates for supported metadata fields."""
     where = query.split(" where ", 1)[1] if " where " in query else ""
     predicate_pattern = re.compile(
-        r"(?:(?:\b\w+)\.)?(table_schema|table_name|column_name)\s*"
+        r"(?:(?:\b\w+)\.)?\b([a-z_][a-z0-9_]*)\s*"
         r"(=|like|ilike)\s*'((?:''|[^'])*)'",
         re.I,
     )
@@ -1222,18 +1505,19 @@ def _validate_managed_sql(
 ) -> JSONResponse | None:
     """Validate the intentionally small managed-table SQL grammar."""
     if _is_mutation(query):
+        key = _mutation_key(schema_name, table)
         if query.startswith("update "):
-            if _parse_id_predicate(query) is None:
-                return _syntax_error(req, "UPDATE requires WHERE id = positive integer")
+            if _parse_id_predicate(query, key) is None:
+                return _syntax_error(req, f"UPDATE requires WHERE {key} = positive integer")
             assignments = _parse_update_assignments(
-                query, {column["name"] for column in _schema_loader.get_columns(schema_name, table)}
+                query, _updatable_columns(schema_name, table),
             )
             if not assignments:
                 return _syntax_error(req, "unsupported UPDATE assignment")
-        elif query.startswith("delete ") and _parse_id_predicate(query) is None:
-            return _syntax_error(req, "DELETE requires WHERE id = positive integer")
+        elif query.startswith("delete ") and _parse_id_predicate(query, key) is None:
+            return _syntax_error(req, f"DELETE requires WHERE {key} = positive integer")
         elif query.startswith("insert ") and not re.fullmatch(
-            r"insert\s+into\s+[a-z_][a-z0-9_$]*(?:\.[a-z_][a-z0-9_$]*)?\s*"
+            rf"insert\s+into\s+{_SQL_RELATION}\s*"
             r"\([a-z_][a-z0-9_$]*(?:\s*,\s*[a-z_][a-z0-9_$]*)*\)\s*"
             r"values\s*\(.+\)", query, re.I,
         ):
@@ -1250,7 +1534,21 @@ def _validate_managed_sql(
         return _syntax_error(req, "invalid LIMIT clause")
     if re.search(r"\boffset\b(?!\s+\d+\b)", query, re.I):
         return _syntax_error(req, "invalid OFFSET clause")
-    if " where " in query and _parse_id_predicate(query) is None:
+    if schema_name == RETAIL_SCHEMA:
+        if not re.fullmatch(
+            rf"select .+? from {_SQL_RELATION}"
+            r"(?: where (?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*\s*=\s*\d{1,10})?"
+            r"(?: limit \d{1,10}(?:\s*,\s*\d{1,10})?)?(?: offset \d{1,10})?",
+            query,
+        ):
+            return _syntax_error(req, "unsupported Brightcart SELECT clause")
+        predicate = _parse_integer_predicate(query)
+        if predicate and predicate[0] not in {
+            column["name"] for column in _schema_loader.get_columns(schema_name, table)
+            if _column_sql_type(column) == "integer"
+        }:
+            return _syntax_error(req, "WHERE requires a known integer column")
+    elif " where " in query and _parse_id_predicate(query) is None:
         return _syntax_error(req, "unsupported WHERE predicate")
     columns = [column["name"] for column in _schema_loader.get_columns(schema_name, table)]
     match = re.search(r"\bselect\s+(.*?)\s+from\s+", query, re.I)
@@ -1274,9 +1572,10 @@ async def _handle_show_tables(
     req: DecisionRequest, schema_name: str
 ) -> JSONResponse:
     depth = _exposure.get_depth(req.session_id)
-    visible = _schema_loader.get_tables_at_depth(schema_name, depth)
+    loader = _request_schema(req)
+    visible = loader.get_tables_at_depth(schema_name, depth)
     # Check if any trap tables are visible (depth 3)
-    trap_tables = _schema_loader.get_trap_tables(schema_name)
+    trap_tables = loader.get_trap_tables(schema_name)
     is_trap = any(t in visible for t in trap_tables)
     if req.protocol.lower().startswith("postgres"):
         rows = [{"schemaname": "public", "tablename": t} for t in visible]
@@ -1285,6 +1584,10 @@ async def _handle_show_tables(
         column = f"Tables_in_{req.database or DEFAULT_DATABASE}"
         rows = [{column: t} for t in visible]
         columns = [column]
+        if getattr(req, "full_tables", False) is True:
+            columns.append("Table_type")
+            for row in rows:
+                row["Table_type"] = "BASE TABLE"
 
     return _json_response(DecisionResponse(
         mode="fake",
@@ -1300,15 +1603,16 @@ async def _handle_show_tables(
     ), producer_action='catalog_response')
 
 
-@producer(lambda api, a: api._strategy_registry.strategy_for_asset(a[2], (api._extract_table(a[1]) or a[0].table)).strategy_id)
+@producer(lambda api, a: api._strategy_registry.strategy_for_asset(
+    a[2], a[3] if len(a) > 3 else api._extract_table(a[1]) or a[0].table).strategy_id)
 async def _handle_count(
-    req: DecisionRequest, fp: str, schema_name: str
+    req: DecisionRequest, fp: str, schema_name: str, table: str | None = None,
 ) -> JSONResponse:
-    table = _extract_table(fp) or req.table
+    table = table or _extract_table(fp) or req.table
     if not table:
         return _json_response(DecisionResponse(mode="passthrough"), producer_action='baseline_response')
 
-    table_def = _schema_loader.get_table(schema_name, table)
+    table_def = _request_schema(req).get_table(schema_name, table)
     if not table_def:
         return _json_response(DecisionResponse(mode="passthrough"), producer_action='baseline_response')
 
@@ -1321,24 +1625,34 @@ async def _handle_count(
     table_depth = table_def.get("exposure_depth", 1)
     _exposure.record_table_access(req.session_id, table, table_depth)
 
-    base_count = _generator.generate_count(
-        table_def.get("row_count", 100), (principal_seed.get() or req.session_id), table
-    )
-    delta = _mutations.get_count_delta(req.session_id, table)
-    count = max(0, base_count + delta)
+    if schema_name == RETAIL_SCHEMA:
+        count = len(_retail_view(req, table))
+        explanation = f"COUNT for {table}: {count} rows"
+    else:
+        base_count = _generator.generate_count(
+            table_def.get("row_count", 100), (principal_seed.get() or req.session_id), table
+        )
+        delta = _mutations.get_count_delta(req.session_id, table)
+        count = max(0, base_count + delta)
+        explanation = f"COUNT for {table}: {count} rows (base={base_count} delta={delta})"
 
     is_trap = table_def.get("is_trap", False)
     count_column = "count" if req.protocol.lower().startswith("postgres") else "COUNT(*)"
+    rows = [{count_column: count}]
+    if schema_name == RETAIL_SCHEMA:
+        limit, offset = _parse_limit_offset(fp)
+        rows = rows[offset:offset + limit]
     return _json_response(DecisionResponse(
         mode="fake",
-        count=count,
-        rows=[{count_column: count}],
+        count=count if rows else None,
+        source_table=table,
+        rows=rows,
         columns=[count_column],
         column_types=["bigint"],
         latency_ms=_latency(req.deception_level, base=20),
         profile="fake_table_data",
         is_trap=is_trap,
-        explanation=f"COUNT for {table}: {count} rows (base={base_count} delta={delta})",
+        explanation=explanation,
         strategy_id=_strategy_id_for_table(schema_name, table),
     ), producer_action=read_action)
 
@@ -1347,7 +1661,8 @@ async def _handle_count(
 async def _handle_select(
     req: DecisionRequest, table: str, schema_name: str
 ) -> JSONResponse:
-    table_def = _schema_loader.get_table(schema_name, table)
+    loader = _request_schema(req)
+    table_def = loader.get_table(schema_name, table)
     if not table_def:
         return _json_response(DecisionResponse(mode="passthrough"), producer_action='baseline_response')
 
@@ -1360,20 +1675,74 @@ async def _handle_select(
     table_depth = table_def.get("exposure_depth", 1)
     _exposure.record_table_access(req.session_id, table, table_depth)
 
-    columns_def = _schema_loader.get_columns(schema_name, table)
+    columns_def = loader.get_columns(schema_name, table)
+    limit, offset = _parse_limit_offset(req.query_normalized)
+    effective_limit = min(limit, 100)
+    if schema_name == RETAIL_SCHEMA:
+        rows = _retail_view(req, table)[offset:offset + effective_limit]
+    else:
+        rows = _historical_rows(req, schema_name, table, table_def, columns_def, effective_limit, offset)
+
+    all_col_names = [c["name"] for c in columns_def]
+    col_names = getattr(req, "projection", None) or _parse_select_projection(req.query_normalized, all_col_names)
+    rows = [{column: row.get(column) for column in col_names} for row in rows]
+    is_trap = table_def.get("is_trap", False)
+
+    if is_trap:
+        log.warning(
+            "TRAP TABLE ACCESSED: session=%s table=%s depth=%d",
+            _short_id(req.session_id), table, table_depth,
+        )
+
+    return _json_response(DecisionResponse(
+        mode="fake",
+        rows=rows,
+        columns=col_names,
+        source_table=table,
+        column_types=[
+            _column_sql_type(next(column for column in columns_def if column["name"] == name))
+            for name in col_names
+        ],
+        latency_ms=_latency(req.deception_level, base=45),
+        profile="high_value_target" if is_trap else "fake_table_data",
+        is_trap=is_trap,
+        explanation=f"Fake rows for {table}: {len(rows)} rows returned",
+        strategy_id=_strategy_id_for_table(schema_name, table),
+    ), producer_action=read_action)
+
+
+def _retail_view(req, table):
+    """Read the immutable base plus the existing connection/principal overlay."""
+    if isinstance(getattr(req, "view", None), mysql_view.SessionCatalog):
+        rows = req.view.rows(req.session_id, table, _generator, _mutations)
+        predicate = getattr(req, "predicate", None)
+        if predicate:
+            column, value = predicate
+            return [row for row in rows if value is not None and row[column] == value]
+        return rows
+    rows = _generator.retail_rows(table)
+    if _mutations.has_mutations(req.session_id, table):
+        inserted = _mutations.get_inserted_rows(req.session_id, table)
+        rows = _mutations.apply_rows(
+            req.session_id, table, [*inserted, *rows], id_column=_mutation_key(RETAIL_SCHEMA, table),
+        )
+    predicate = _parse_integer_predicate(req.query_normalized)
+    if predicate is None:
+        return rows
+    column, expected = predicate
+    return [row for row in rows if row.get(column) == expected]
+
+
+def _historical_rows(req, schema_name, table, table_def, columns_def, effective_limit, offset):
     # Use the same deterministic effective count as COUNT(*) so pagination
     # probes cannot easily detect a mismatch between count and rows.
     base_count = _generator.generate_count(
         table_def.get("row_count", 100), (principal_seed.get() or req.session_id), table
     )
-    limit, offset = _parse_limit_offset(req.query_normalized)
     row_id = _parse_id_predicate(req.query_normalized)
     if row_id is not None:
         offset = max(0, row_id - 1)
-        limit = 1
-
-    # Cap rows — never return more than 100 regardless of LIMIT
-    effective_limit = min(limit, 100)
+        effective_limit = 1
 
     if schema_name == "hr" and table in {"employees", "departments"}:
         schema_tables = _schema_loader.get_all_tables(schema_name)
@@ -1422,33 +1791,7 @@ async def _handle_select(
         rows = inserted_matches + [row for row in rows if row.get("id") == row_id]
     elif inserted and offset == 0:
         rows = inserted[:effective_limit] + rows[:max(0, effective_limit - len(inserted))]
-    rows = _mutations.apply_rows(req.session_id, table, rows)
-
-    all_col_names = [c["name"] for c in columns_def]
-    col_names = _parse_select_projection(req.query_normalized, all_col_names)
-    rows = [{column: row.get(column) for column in col_names} for row in rows]
-    is_trap = table_def.get("is_trap", False)
-
-    if is_trap:
-        log.warning(
-            "TRAP TABLE ACCESSED: session=%s table=%s depth=%d",
-            _short_id(req.session_id), table, table_depth,
-        )
-
-    return _json_response(DecisionResponse(
-        mode="fake",
-        rows=rows,
-        columns=col_names,
-        column_types=[
-            _column_sql_type(next(column for column in columns_def if column["name"] == name))
-            for name in col_names
-        ],
-        latency_ms=_latency(req.deception_level, base=45),
-        profile="high_value_target" if is_trap else "fake_table_data",
-        is_trap=is_trap,
-        explanation=f"Fake rows for {table}: {len(rows)} rows returned",
-        strategy_id=_strategy_id_for_table(schema_name, table),
-    ), producer_action=read_action)
+    return _mutations.apply_rows(req.session_id, table, rows)
 
 
 @producer(lambda api, a: "D6" if api._schema_loader.get_table(a[3], a[2]) else "D0")
@@ -1473,6 +1816,7 @@ async def _handle_mutation(
         return denied
 
     transaction_active = getattr(req, "transaction_state", "idle") == "in_transaction"
+    key = _mutation_key(schema_name, table)
     affected = 0
     if fp.startswith("insert"):
         row = _fake_insert_row(req, schema_name, table)
@@ -1483,9 +1827,9 @@ async def _handle_mutation(
             )
             affected = 1
     elif fp.startswith("update"):
-        row_id = _parse_id_predicate(fp)
+        row_id = _parse_id_predicate(fp, key)
         assignments = _parse_update_assignments(
-            fp, {column["name"] for column in _schema_loader.get_columns(schema_name, table)}
+            fp, _updatable_columns(schema_name, table),
         )
         if row_id is not None and assignments and _row_id_exists(req, schema_name, table, row_id):
             _mutations.record_update(
@@ -1494,7 +1838,7 @@ async def _handle_mutation(
             )
             affected = 1
     elif fp.startswith("delete"):
-        row_id = _parse_id_predicate(fp)
+        row_id = _parse_id_predicate(fp, key)
         if row_id is None:
             # Preserve the existing mutation-audit hook for placeholder or
             # unsupported predicates without pretending a row was deleted.
@@ -1606,9 +1950,13 @@ def _system_var_response(req: DecisionRequest, fp: str) -> JSONResponse | None:
     return None
 
 
+def visible_database_name() -> str:
+    name = _schema_loader.database_name() if _schema_loader is not None else None
+    return name if isinstance(name, str) else DEFAULT_DATABASE
+
+
 def _visible_databases(req: DecisionRequest) -> list[str]:
-    connected = str(getattr(req, "database", "") or DEFAULT_DATABASE)
-    return ["testdb"]
+    return [req.database or DEFAULT_DATABASE]
 
 
 def _strategy_id_for_table(schema_name: str, table_name: str) -> str:
@@ -1661,13 +2009,24 @@ def _relation_error(
             sqlstate="42P01",
             explanation=explanation,
         ), producer_action='policy_rejection')
-    database = str(getattr(req, "database", "") or "testdb")
+    database = str(getattr(req, "database", "") or DEFAULT_DATABASE)
     return _json_response(DecisionResponse(
         mode="block",
         error_msg=f"Table '{database}.{table_name}' doesn't exist",
+        source_table=table_name,
         error_code=1146,
         sqlstate="42S02",
         explanation=explanation,
+    ), producer_action='policy_rejection')
+
+
+def _unknown_database(req: DecisionRequest) -> JSONResponse:
+    if req.protocol == "postgres":
+        return _json_response(DecisionResponse(
+            mode="block", error_msg="Schema does not exist", sqlstate="3F000",
+        ), producer_action='policy_rejection')
+    return _json_response(DecisionResponse(
+        mode="block", error_msg="Unknown database", error_code=1049, sqlstate="42000",
     ), producer_action='policy_rejection')
 
 
@@ -1721,11 +2080,16 @@ def _fake_insert_row(req: DecisionRequest, schema_name: str, table: str) -> dict
     table_def = _schema_loader.get_table(schema_name, table)
     if not table_def:
         return {}
+    inserted_count = len(_mutations.get_inserted_rows(req.session_id, table))
+    if schema_name == RETAIL_SCHEMA:
+        base = _generator.retail_rows(table)
+        row = dict(base[inserted_count % len(base)])
+        row[_mutation_key(schema_name, table)] = len(base) + inserted_count + 1
+        return row
     columns_def = _schema_loader.get_columns(schema_name, table)
     base_count = _generator.generate_count(
         table_def.get("row_count", 100), (principal_seed.get() or req.session_id), table
     )
-    inserted_count = len(_mutations.get_inserted_rows(req.session_id, table))
     rows = _generator.generate_rows(
         columns=columns_def,
         row_count=base_count + inserted_count + 1,
@@ -1737,29 +2101,56 @@ def _fake_insert_row(req: DecisionRequest, schema_name: str, table: str) -> dict
     return rows[0] if rows else {}
 
 
-def _extract_table(fp: str) -> str:
-    """Best-effort table name extraction from normalised fingerprint."""
+def _identifier(value: str) -> str:
+    return value.strip().strip('`"').lower()
+
+
+def _extract_relation(fp: str) -> list[str]:
     match = re.search(
-        r"\b(?:from|into|update|join)\s+([a-z_][a-z0-9_$]*(?:\.[a-z_][a-z0-9_$]*)?)",
+        rf"\b(?:from|into|update|join)\s+({_SQL_RELATION})(?=\s|$|\(|;)",
         str(fp or ""), re.I,
     )
-    if match:
-        return match.group(1).split(".")[-1].lower()
-    return ""
+    return [_identifier(part) for part in match[1].split(".")] if match else []
 
 
-def _parse_id_predicate(query: str) -> int | None:
-    """Parse the supported bounded row predicate: WHERE [alias.]id = integer."""
+def _extract_table(fp: str) -> str:
+    relation = _extract_relation(fp)
+    return relation[-1] if relation else ""
+
+
+def _mutation_key(schema_name: str, table: str) -> str:
+    if schema_name == RETAIL_SCHEMA:
+        return next(column["name"] for column in _schema_loader.get_columns(schema_name, table)
+                    if column["type"] == "pk_int")
+    return "id"
+
+
+def _updatable_columns(schema_name: str, table: str) -> set[str]:
+    columns = _schema_loader.get_columns(schema_name, table)
+    if schema_name == RETAIL_SCHEMA:
+        # The existing UPDATE grammar stores JSON scalars, including binary
+        # floats. Keep Brightcart's primary keys and exact monetary values stable.
+        return {column["name"] for column in columns if column["type"] not in {"pk_int", "money"}}
+    return {column["name"] for column in columns}
+
+
+def _parse_integer_predicate(query: str) -> tuple[str, int] | None:
+    """Parse one bounded equality on an optionally qualified identifier."""
     match = re.search(r"\bwhere\s+(.+)$", str(query or ""), re.I)
     if not match:
         return None
     predicate = re.split(r"\s+(?:limit|offset)\s+", match.group(1), maxsplit=1, flags=re.I)[0]
     predicate = predicate.strip().rstrip(";").strip()
     bounded = re.fullmatch(
-        r"(?:(?:[a-z_][a-z0-9_]*)\.)?id\s*=\s*(\d+)",
+        r"(?:[a-z_][a-z0-9_]*\.)?([a-z_][a-z0-9_]*)\s*=\s*(\d{1,10})",
         predicate, re.I,
     )
-    return int(bounded.group(1)) if bounded else None
+    return (bounded.group(1).lower(), int(bounded.group(2))) if bounded else None
+
+
+def _parse_id_predicate(query: str, column: str = "id") -> int | None:
+    predicate = _parse_integer_predicate(query)
+    return predicate[1] if predicate is not None and predicate[0] == column else None
 
 
 def _parse_select_projection(query: str, available: list[str]) -> list[str]:
@@ -1834,6 +2225,8 @@ def _row_id_exists(
     table_def = _schema_loader.get_table(schema_name, table)
     if not table_def or row_id < 1:
         return False
+    if schema_name == RETAIL_SCHEMA:
+        return bool(_retail_view(req, table))
     base_count = _generator.generate_count(
         table_def.get("row_count", 100), (principal_seed.get() or req.session_id), table
     )

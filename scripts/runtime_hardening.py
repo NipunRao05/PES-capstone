@@ -44,8 +44,8 @@ def python_health(port,path='/readyz'):
         f'import urllib.request;urllib.request.urlopen("http://127.0.0.1:{port}{path}",timeout=2).read(1024)'])
 
 
-def apply(model,flags,research):
-    from configuration import ConfigError,read_yaml
+def apply(model, flags, research, exposure, host_ports):
+    from configuration import ConfigError, PROXY_PORTS, read_yaml
     p=policy();services=model['services'];nets=p['networks']
     # Replace the old replay-only nginx with one loopback management gateway.
     services.pop('sandbox-replay-api',None)
@@ -82,17 +82,15 @@ def apply(model,flags,research):
         s.setdefault('labels',{}).update({'honeypot.environment':'controlled-baseline'})
         s['logging']={'driver':'json-file','options':{'max-size':str(p['docker_log_max_size_mb'])+'m',
             'max-file':str(p['docker_log_max_files']),'labels':'com.docker.compose.service,com.docker.compose.project,honeypot.environment'}}
-        if name not in {'pgproxy','mysqlproxy','operator-gateway'}:s.pop('ports',None)
-        elif name in {'pgproxy','mysqlproxy'}:
-            allowed={'5432','15432'} if name=='pgproxy' else {'3306','13306'}
-            s['ports']=[binding for binding in s.get('ports',[]) if str(binding).split(':')[-1] in allowed]
-            public_port = '5432' if name == 'pgproxy' else '3306'
-            s['ports'] = [
-                str(binding).replace('127.0.0.1:', '0.0.0.0:', 1)
-                if str(binding).rsplit(':', 1)[-1] == public_port
-                else binding
-                for binding in s['ports']
-            ]
+        if name in PROXY_PORTS:
+            _, ordinary, operator = PROXY_PORTS[name]
+            host = '0.0.0.0' if exposure == 'cloud-public' else '127.0.0.1'
+            s['ports'] = [f'{host}:{host_ports[name]}:{ordinary}', f'127.0.0.1:{operator}:{operator}']
+            if exposure == 'cloud-public':
+                # A daemon restart must not re-publish the public listeners before launcher approval.
+                s['restart'] = 'no'
+        elif name != 'operator-gateway':
+            s.pop('ports', None)
         if name in python_services or name in {'scaling-agent','json-exporter','operator-gateway','pgproxy','mysqlproxy'}:
             s.update(read_only=True,cap_drop=['ALL'])
             s['tmpfs']=['/tmp:rw,noexec,nosuid,size=64m']
@@ -171,6 +169,11 @@ def apply(model,flags,research):
 
 def gateway_configuration(model):
     services=model['services'];blocks=[]
+    if 'grafana' in services and 'evidence-store' in services:
+        blocks.append('''server { listen 8013;
+ location / { return 404; }
+ location /console/ { limit_except GET { deny all; }
+ set $store http://evidence-store:8011; proxy_pass $store$request_uri; } }''')
     for port,(name,target) in GATEWAY_TARGETS.items():
         if name not in services:continue
         blocks.append(f'''server {{ listen {port}; server_name _;

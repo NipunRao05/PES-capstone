@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 import pytest
@@ -31,9 +32,9 @@ def secrets():
     return env
 
 
-def model():
-    with patch.object(c,'read_environment',return_value=secrets()):
-        f,p,o,e,s=c.load();return c.render(f,p,o,s)['compose.yaml']
+def model(**overrides):
+    with patch.object(c,'read_environment',return_value={**secrets(), **overrides}):
+        f,p,o,e,s=c.load();return c.render(f,p,o,s,env=e)['compose.yaml']
 
 
 def test_every_enabled_service_bounded_socket_free_and_reviewed_networks():
@@ -58,6 +59,90 @@ def test_every_enabled_service_bounded_socket_free_and_reviewed_networks():
     assert not any(str(p).endswith(':9091') for p in value['services']['mysqlproxy']['ports'])
     assert 'state' not in value['services']['sandbox-replay-engine']['networks']
     assert 'application' not in value['services']['sandbox-replay-engine']['networks']
+
+
+def test_only_ordinary_proxy_ports_become_public():
+    local = model()
+    public = model(NEXORA_EXPOSURE_MODE='cloud-public')
+    local_ports = {name: service['ports'] for name, service in local['services'].items() if service.get('ports')}
+    public_ports = {name: service['ports'] for name, service in public['services'].items() if service.get('ports')}
+    assert local_ports['pgproxy'] == ['127.0.0.1:5432:5432', '127.0.0.1:15432:15432']
+    assert local_ports['mysqlproxy'] == ['127.0.0.1:3306:3306', '127.0.0.1:13306:13306']
+    assert public_ports == {**local_ports,
+        'pgproxy': ['0.0.0.0:5432:5432', '127.0.0.1:15432:15432'],
+        'mysqlproxy': ['0.0.0.0:3306:3306', '127.0.0.1:13306:13306']}
+    assert set(public_ports) == {'pgproxy', 'mysqlproxy', 'operator-gateway'}
+    for name, port, operator in (('pgproxy', 5432, 15432), ('mysqlproxy', 3306, 13306)):
+        service = public['services'][name]
+        assert service['restart'] == 'no'
+        assert service['environment']['PROXY_LISTEN_ADDR'] == f'0.0.0.0:{port}'
+        assert service['environment']['OPERATOR_LISTEN_ADDR'] == f'0.0.0.0:{operator}'
+    assert public['networks'] == local['networks']
+
+
+def test_exposure_validation_and_local_port_override():
+    with pytest.raises(c.ConfigError, match='NEXORA_EXPOSURE_MODE'):
+        model(NEXORA_EXPOSURE_MODE='automatic')
+    with pytest.raises(c.ConfigError, match='3306 and 5432'):
+        model(NEXORA_EXPOSURE_MODE='cloud-public', MYSQLPROXY_HOST_PORT='13307')
+    with pytest.raises(c.ConfigError, match='collide'):
+        model(PGPROXY_HOST_PORT='13306')
+    local = model(NEXORA_EXPOSURE_MODE='local', MYSQLPROXY_HOST_PORT='13307')
+    assert local['services']['mysqlproxy']['ports'][0] == '127.0.0.1:13307:3306'
+
+
+@pytest.mark.parametrize('args, message', [
+    (['compose', 'up', '-d'], 'explicit --public-gate'),
+    (['compose', 'restart'], 'explicit --public-gate'),
+    (['prepare'], 'gated compose up'),
+    (['--public-gate', 'fixture.json', 'compose', 'up', '-d'], 'strict deployment mode'),
+])
+def test_public_selection_cannot_create_artifacts_or_invoke_docker_without_gate(monkeypatch, capsys, args, message):
+    import honeypot
+
+    monkeypatch.setattr(c, 'read_environment', lambda: {**secrets(), 'NEXORA_EXPOSURE_MODE': 'cloud-public'})
+    monkeypatch.setattr(sys, 'argv', ['honeypot.py', *args])
+    with patch.object(honeypot, 'write_artifacts') as write, patch.object(honeypot.subprocess, 'call') as compose:
+        assert honeypot.main() == 1
+        write.assert_not_called()
+        compose.assert_not_called()
+    assert message in capsys.readouterr().err
+
+
+def test_public_status_previews_ports_without_materializing_config(monkeypatch, capsys):
+    import honeypot
+
+    monkeypatch.setattr(c, 'read_environment', lambda: {**secrets(), 'NEXORA_EXPOSURE_MODE': 'cloud-public'})
+    monkeypatch.setattr(sys, 'argv', ['honeypot.py', 'config-status'])
+    with patch.object(honeypot, 'write_artifacts') as write, patch.object(honeypot.subprocess, 'call') as compose:
+        assert honeypot.main() == 0
+        write.assert_not_called()
+        compose.assert_not_called()
+    output = capsys.readouterr().out
+    assert '0.0.0.0:5432:5432' in output and '0.0.0.0:3306:3306' in output
+    assert '127.0.0.1:3000:3000' in output
+
+
+def test_restart_cannot_reuse_old_wildcard_under_local_mode():
+    import honeypot
+
+    def inspect(host, restart='unless-stopped'):
+        bindings = {'3306/tcp': [{'HostIp': host, 'HostPort': '3306'}],
+                    '13306/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '13306'}]}
+        return f'mysqlproxy|capstone-main_edge|{restart}|' + json.dumps(bindings)
+
+    local = model()
+    with patch.object(honeypot.subprocess, 'check_output', side_effect=['fixture-id', inspect('0.0.0.0')]):
+        with pytest.raises(c.ConfigError, match='Cannot restart'):
+            honeypot.verify_restart_bindings(local, {})
+    with patch.object(honeypot.subprocess, 'check_output', side_effect=['fixture-id', inspect('127.0.0.1')]):
+        honeypot.verify_restart_bindings(local, {})
+    public = model(NEXORA_EXPOSURE_MODE='cloud-public')
+    with patch.object(honeypot.subprocess, 'check_output', side_effect=['fixture-id', inspect('0.0.0.0')]):
+        with pytest.raises(c.ConfigError, match='Cannot restart'):
+            honeypot.verify_restart_bindings(public, {})
+    with patch.object(honeypot.subprocess, 'check_output', side_effect=['fixture-id', inspect('0.0.0.0', 'no')]):
+        honeypot.verify_restart_bindings(public, {})
 
 
 def test_gateway_keeps_operator_workflows_and_dynamic_dns():

@@ -11,8 +11,12 @@ def call(command,timeout=8):
 
 
 def main():
-    from configuration import load,render
-    f,p,o,e,c=load();model=render(f,p,o,c)['compose.yaml'];rows={};checks=[]
+    from configuration import exposure_mode,load,render
+    f,p,o,e,c=load()
+    if exposure_mode(e) != 'local':
+        print('Private runtime isolation checks require local exposure mode', file=sys.stderr)
+        return 1
+    model=render(f,p,o,c,env=e)['compose.yaml'];rows={};checks=[]
     for name,s in model['services'].items():
         container=s.get('container_name','capstone-main-'+name+'-1')
         data=json.loads(subprocess.check_output(['docker','inspect',container],text=True))[0]

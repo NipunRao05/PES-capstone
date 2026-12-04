@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from base_world import WORLD_ID, WORLD_VERSION
+from base_world import HR_WORLD
 from generator import DataGenerator, FAKE_TIME_ANCHOR
 from schema_loader import SchemaLoader
 from strategy_registry import StrategyRegistry
@@ -12,13 +12,13 @@ from strategy_registry import StrategyRegistry
 
 def test_manifest_is_single_hr_authority():
     manifest = yaml.safe_load((Path(__file__).parent / "schemas/hr.yaml").read_text())
-    assert (WORLD_ID, WORLD_VERSION) == ("hr_base_v1", 1)
+    assert (HR_WORLD["world_id"], HR_WORLD["world_version"]) == ("hr_base_v1", 1)
     assert manifest["settings"]["database_name"] == "testdb"
     assert manifest["organization"]["reference_date"] == FAKE_TIME_ANCHOR.isoformat()
-    loader = SchemaLoader()
+    loader = SchemaLoader(default_schema="hr")
     for database in ("testdb", "finance", "crm_production", "unknown"):
         assert loader.schema_for_database(database) == "hr"
-    assert set(loader.get_schema_names()) == {"hr", "finance", "crm"}
+    assert {"hr", "finance", "crm"} <= set(loader.get_schema_names())
 
 
 def test_hr_relationships_domains_and_structurally_invalid_lures():
@@ -69,7 +69,8 @@ def test_world_metadata_is_optional_for_legacy_but_validated_for_new_records():
     from strategy_traces import world_metadata
     assert world_metadata({}) == {}
     assert world_metadata({"world_id":""}) == {}
-    assert world_metadata({"world_id":WORLD_ID,"world_version":WORLD_VERSION})["world_id"] == WORLD_ID
-    for invalid in ({"world_id":WORLD_ID}, {"world_id":"../bad", "world_version":1}):
+    world_id, world_version = HR_WORLD["world_id"], HR_WORLD["world_version"]
+    assert world_metadata({"world_id":world_id,"world_version":world_version})["world_id"] == world_id
+    for invalid in ({"world_id":world_id}, {"world_id":"../bad", "world_version":1}):
         with pytest.raises(ValueError):
             world_metadata(invalid)

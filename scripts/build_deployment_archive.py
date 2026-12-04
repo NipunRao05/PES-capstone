@@ -15,6 +15,7 @@ SCRIPT_FILES={'configuration.py','honeypot.py','runtime_hardening.py','deploymen
     'verify_azure_private_deployment.py','verify_external_ports.py','validate_azure_gate.py','backup_azure_evidence.py',
     'validate_query_trace_runtime.py','validate_backend_containment.py','backend_containment.py',
     'audit_base_world.py','export_research_evidence.py','config-requirements.txt'}
+SCRIPT_FILES.add('security_dashboard.py')
 SUFFIXES={'.py','.go','.mod','.sum','.yaml','.yml','.json','.sh','.conf','.service','.example','.lock','.txt'}
 
 
@@ -53,7 +54,7 @@ def build(output,development=False):
     status=subprocess.check_output(['git','status','--porcelain=v1','--untracked-files=all'],cwd=ROOT)
     dirty=bool(status.strip())
     if dirty and not development:raise ValueError('Release requires clean source; --development produces a NON-RELEASE archive')
-    flags,policy,obs,env,compose=load();model=render(flags,policy,obs,compose)['compose.yaml']
+    flags,policy,obs,env,compose=load();model=render(flags,policy,obs,compose,env=env)['compose.yaml']
     contents=collect(ROOT,model)
     hashes={name:hashlib.sha256(data).hexdigest() for name,data in contents.items()}
     source_digest=hashlib.sha256(canonical(hashes).encode()).hexdigest()

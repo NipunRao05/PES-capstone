@@ -18,7 +18,7 @@ class OrdinaryTransactionTests(unittest.TestCase):
         self.old = {name: getattr(api, name) for name in (
             "_schema_loader", "_generator", "_exposure", "_mutations", "DECIDE_RATE_LIMIT_ENABLED")}
         self.redis = principal_fixtures.MemoryRedis()
-        api._schema_loader = SchemaLoader()
+        api._schema_loader = SchemaLoader(default_schema="hr")
         api._generator = DataGenerator()
         api._exposure = ExposureTracker(self.redis)
         api._mutations = MutationStore(self.redis)

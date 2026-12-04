@@ -81,7 +81,7 @@ def resolved_nonsecret(value, env):
 
 
 def create(flags, policy, obs, env, artifacts):
-    from configuration import read_yaml
+    from configuration import active_world, read_yaml
     if env.get('HONEYPOT_EXPERIMENT_ID','deterministic_baseline')!='deterministic_baseline' or env.get('HONEYPOT_EXPERIMENT_VERSION','1')!='1':
         raise ValueError('Deployment must reference existing deterministic_baseline v1')
     RUNTIME.mkdir(exist_ok=True)
@@ -95,7 +95,7 @@ def create(flags, policy, obs, env, artifacts):
         identity[key]=env.get(variable) or identity[key]
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",identity[key]):
             raise ValueError("Invalid research deployment identity")
-    world=read_yaml("deception_engine/schemas/hr.yaml")
+    world=active_world()
     registry=read_yaml("deception_engine/strategies/registry.yaml")
     commit,source=source_identity(ROOT)
     config={"features":flags,"policy":policy,"observability":obs,

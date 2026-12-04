@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -48,6 +49,48 @@ def validate_secrets(env):
 
 def fingerprints(env):
     return {name:hashlib.sha256(env[name].encode()).hexdigest() for name in STABLE}
+
+
+def require_public_gate(env, receipt_path):
+    """Check the existing private validation receipt before public startup."""
+    from configuration import ConfigError, ROOT, RUNTIME
+    from deployment_manifest import digest, source_identity
+    from validate_azure_gate import REPORT_NAMES, load_report
+
+    if receipt_path is None:
+        raise ConfigError('cloud-public startup requires an explicit --public-gate receipt')
+    deployment_id = env.get('HONEYPOT_DEPLOYMENT_ID')
+    run_id = env.get('HONEYPOT_RUN_ID')
+    if env.get('HONEYPOT_DEPLOYMENT_MODE') != 'true' or not deployment_id or not run_id:
+        raise ConfigError('cloud-public startup requires strict deployment mode and explicit deployment and run IDs')
+
+    def sha256_hex(value):
+        return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+    try:
+        receipt = load_report(private_file(receipt_path), deployment_id)
+        manifest_id = receipt['manifest_id']
+        proofs = receipt['artifacts']
+        if not sha256_hex(manifest_id) or set(proofs) != set(REPORT_NAMES) or not all(map(sha256_hex, proofs.values())):
+            raise ValueError('invalid receipt structure')
+        manifest = json.loads((RUNTIME / 'manifests' / (manifest_id + '.json')).read_text(encoding='utf-8'))
+        if (manifest.pop('manifest_id'), manifest['deployment_id'], manifest['run_id']) != (manifest_id, deployment_id, run_id):
+            raise ValueError('manifest scope mismatch')
+        if manifest['image_inventory_status'] != 'OBSERVED_AFTER_STARTUP' or not manifest['images']:
+            raise ValueError('image inventory missing')
+        if manifest.pop('image_inventory_digest') != digest(manifest['images']):
+            raise ValueError('image inventory integrity mismatch')
+        manifest.update(images={}, image_inventory_status='NOT_CAPTURED')
+        if digest(manifest) != manifest_id:
+            raise ValueError('manifest integrity mismatch')
+        services = manifest['resolved_nonsecret_configuration']['compose']['services']
+        if any(not port.startswith('127.0.0.1:') for service in services.values() for port in service.get('ports', [])):
+            raise ValueError('receipt must reference a private launch')
+        commit, source = source_identity(ROOT)
+        if (manifest['git_commit'], manifest['source_digest']) != (commit, digest(source)):
+            raise ValueError('source changed since private validation')
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        raise ConfigError('Public gate refused: require a fresh private receipt and matching verified launch/source') from None
 
 
 def validate_data(root,env,*,runtime_dir=None,min_free_gib=20):
