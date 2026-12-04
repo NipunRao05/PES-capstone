@@ -52,3 +52,9 @@ crash.*.log
 # Terraform backup and crash files
 *.tfstate.backup
 scripts/runtime_hardening.py.bak
+
+
+
+/.agents/
+/.claude/
+/.rederive/
