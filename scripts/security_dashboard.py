@@ -5,10 +5,13 @@ PAGES = (("Security Overview", "security"), ("Session Explorer", "sessions"),
          ("Session Investigation", "investigation"), ("Platform Health", "honeypot-operations"),
          ("Scaling Analytics", "capstone-scaling"))
 FILTERS = ("protocol", "origin", "account", "authentication", "source", "category", "principal")
-NUMBERS = set("sessions queries logins_failed successful errors rejected unavailable count reads writes affected pre_drop".split())
+NUMBERS = set("sessions queries logins_failed successful errors rejected unavailable count continued reads writes affected pre_drop duration".split())
 TIMES = {"time", "first_seen", "last_seen", "last_sql", "start", "end"}
 LABELS = dict(sql="SQL Statement", username="Account", event="Event ID", origin_label="Traffic Origin",
-              last_seen="Last Activity", last_sql="Last SQL Activity", queries="SQL Events", pre_drop="Pre-drop Logical Rows")
+              last_seen="Last Activity", last_sql="Last SQL Activity", queries="SQL Events", pre_drop="Pre-drop Logical Rows",
+              target="SQL Target", resource="Virtual Resource", writes="Change Statements", continued="With Later SQL",
+              later="Later SQL for Example", source_event="Source Event ID", target_event="Target Event ID",
+              duration="Recorded Duration", example="Example SQL")
 WINDOW = "start=$__from&end=$__to"
 SEARCH = WINDOW + "&cursor=${cursor:percentencode}&session=${lookup:percentencode}" + "".join(
     "&" + name + "=$" + "{" + name + ":percentencode}" for name in FILTERS)
@@ -55,7 +58,7 @@ def evidence(title, view, fields, pos, description="", *, kind="table", params=W
                     else "timestamp_epoch" if n in TIMES else "string") for n in names]
     options = {
         "table": {"cellHeight": "sm", "showHeader": True,
-                  "footer": {"enablePagination": view in {"sql", "search"}}},
+                  "footer": {"enablePagination": view in {"sql", "search", "relationships", "indicators", "observations"}}},
         "stat": {"colorMode": "none", "graphMode": "none", "textMode": "value",
                  "reduceOptions": {"calcs": ["lastNotNull"], "values": False}},
         "barchart": {"orientation": "horizontal", "xField": field("category"), "showValue": "always",
@@ -63,7 +66,7 @@ def evidence(title, view, fields, pos, description="", *, kind="table", params=W
     }
     if kind == "stat" and names == ["scope"]:
         options["stat"]["reduceOptions"]["fields"] = "/^Scope$/"
-    styles = [*styles, *(override(n, unit="dateTimeAsLocal", custom__width=170) for n in names if n in TIMES)]
+    styles = [*styles, *(override(n, unit="time:MMM D HH:mm:ss", custom__width=153) for n in names if n in TIMES)]
     defaults = {"noValue": empty}
     if kind == "table":
         defaults["custom"] = {"filterable": True}
@@ -144,18 +147,26 @@ def overview():
                 ('verified="false"', "Unavailable / min"))
         ], grid(12, 7, 12, 7), "Mutually exclusive outcomes by Evidence Store ingestion time."),
         section("Activity Composition", 14),
-        evidence("SQL Activity by Operation", "composition", "category count", grid(0, 15, 12, 6),
-                 scope + " Categories use conservative SQL shapes.", kind="barchart"),
-        evidence("Most Accessed Database Objects", "objects", "target reads writes", grid(12, 15, 12, 6),
-                 "Ranks recorded relations and assets. See Coverage for events without a recorded target."),
-        section("Notable Observations", 21),
-        evidence("Recent Observations", "observations", "time observation target outcome session event", grid(0, 22, 24, 7),
-                 "Up to twelve qualifying events in the selected window.", styles=(
-                     override("event", custom__hidden=True), override("session", custom__width=148, custom__inspect=True,
+        evidence("SQL Activity by Operation", "composition", "category count", grid(0, 15, 12, 8),
+                 scope + " Unclassified statements appear in a separate bar.", kind="barchart"),
+        evidence("Most Accessed Database Objects", "objects", "target protocol database reads writes", grid(12, 15, 12, 8),
+                 "Ranks explicit SQL relation references by protocol and reported database. Counts include failed statements and use the spelling of the retained reference.",
+                 styles=(override("reads", custom__width=74), override("writes", custom__width=148),
+                         override("protocol", custom__width=98), override("target", custom__inspect=True))),
+        section("Notable Events and Coverage Gaps", 23),
+        evidence("Notable Events", "observations", "time observation target outcome effect origin_label session event", grid(0, 24, 24, 8),
+                 "Up to twelve events with a host command, a destructive SQL statement, or an explicit retrieval request. The response and any simulated effect are shown separately. Select Session to inspect evidence.", styles=(
+                     override("event", custom__hidden=True), override("outcome", custom__inspect=True),
+                     override("session", custom__width=148, custom__inspect=True,
                      links=link("Inspect session and event", "/d/investigation?var-session=${__value.raw}" + FOCUS_EVENT + RANGE)))),
-        section("Recent Sessions", 29),
+        evidence("Coverage Gaps", "gaps", "gap count continued example later session event", grid(0, 32, 24, 7),
+                 "Counts may overlap. Continuation means later retained SQL in the same session, which may fall outside this window.",
+                 styles=(override("event", custom__hidden=True), override("example", custom__width=440, custom__inspect=True),
+                         override("session", custom__width=148,
+                                  links=link("Inspect example", "/d/investigation?var-session=${__value.raw}" + FOCUS_EVENT + RANGE)))),
+        section("Recent Sessions", 39),
         evidence("Recently Active Connections", "sessions", "last_seen protocol username authentication queries activity session",
-                 grid(0, 30, 24, 7), "Twelve connections ordered by latest retained observation.",
+                 grid(0, 40, 24, 7), "Twelve connections ordered by latest retained observation.",
                  params=WINDOW + "&page_size=12", styles=(override("session", custom__width=148, custom__inspect=True,
                  links=link("Investigate session", SESSION)),)),
     ])
@@ -185,41 +196,55 @@ def investigation():
     hide_event = override("event", custom__hidden=True)
     panels = [section("Connection Context and Lifecycle", 0),
         panel("Selected Connection", "summary", "session protocol username database authentication origin_label source principal",
-              grid(0, 1, 24, 3), "Inspect or copy full identifiers.", styles=(
+              grid(0, 1, 24, 4), "Inspect or copy full identifiers.", styles=(
                   override("session", custom__inspect=True, custom__width=180),
                   *(override(n, custom__inspect=True, links=link("Search recorded matches",
                     "/d/sessions?var-" + key + "=${__value.raw}" + RANGE))
                     for n, key in (("username", "account"), ("source", "source"), ("principal", "principal"))))),
-        panel("Recorded Times and Coverage", "summary", "start last_sql last_seen end close_reason coverage",
-              grid(0, 4, 24, 3), "Missing lifecycle values are shown as unavailable."),
-        panel("Connection and Authentication Events", "lifecycle", "time stage detail event", grid(0, 7, 24, 6),
+        panel("Recorded Times and Coverage", "summary", "first_seen last_seen start end duration close_reason coverage",
+              grid(0, 5, 24, 4), "Duration requires retained start and end events.",
+              styles=(override("duration", unit="s"),)),
+        panel("Connection and Authentication Events", "lifecycle", "time stage detail event", grid(0, 9, 24, 6),
               "Includes retained authentication attempts with zero SQL.", styles=(override("stage", links=event_link), hide_event)),
-        section("Activity Snapshot", 13)]
-    panels.extend(panel(title, "summary", key, grid(i * 3, 14, 3, 4), "Retained query outcomes.", kind="stat", empty="Unavailable")
+        section("Activity Snapshot", 15)]
+    panels.extend(panel(title, "summary", key, grid(i * 3, 16, 3, 5), "Retained query outcomes.", kind="stat", empty="Unavailable")
                   for i, (title, key) in enumerate((("Queries", "queries"), ("Successful", "successful"),
                        ("Errors", "errors"), ("Rejected", "rejected"), ("Unavailable", "unavailable"))))
     colors = {value: {"text": value, "color": color, "index": i}
               for i, (value, color) in enumerate((("Successful", "green"), ("Error", "red"),
                                                  ("Rejected", "orange"), ("Unavailable", "gray")))}
     panels.extend([
-        panel("Operation Composition", "session-composition", "category count", grid(15, 14, 9, 4), kind="barchart"),
-        section("SQL Activity", 18),
-        panel("Recorded SQL", "sql", "time operation target sql outcome response event", grid(0, 19, 24, 10),
-              "Select Response for retained evidence. PostgreSQL host operations model fictional state. No host programs ran and no external content was fetched.",
-              styles=(override("sql", custom__width=445, custom__inspect=True), override("operation", custom__width=92),
+        panel("Activity by SQL Behavior", "session-composition", "category count", grid(15, 16, 9, 5), kind="barchart"),
+        section("Session Progression", 21),
+        panel("Observed Activity Timeline", "sql", "time behavior target sql outcome response effect event", grid(0, 22, 24, 13),
+              "Oldest first. Behavior describes the retained SQL structure. Select a response to open its retained event.",
+              styles=(override("sql", custom__width=345, custom__inspect=True), override("behavior", custom__width=195),
+                      override("target", custom__width=125), override("effect", custom__inspect=True),
                       override("outcome", custom__width=110, mappings=[{"type": "value", "options": colors}],
                                custom__cellOptions={"type": "color-text"}),
-                      override("response", links=event_link), hide_event)),
-        section("Effects and Relationships", 29),
-        panel("Observed Effects", "effects", "time target action effect pre_drop affected event", grid(0, 30, 12, 8),
-              "An empty table means no recorded state effects in the retained evidence.",
+                      override("response", custom__inspect=True, links=event_link), hide_event)),
+        section("Relationships and Evidence", 35),
+        panel("Derived Event Relationships", "relationships", "time relationship_type basis source_event target_event", grid(0, 36, 24, 8),
+              "Each row names its basis. Temporal order alone supports the metadata relationship. Both IDs are clickable.",
+              styles=(override("basis", custom__inspect=True), *(override(name, custom__width=165, custom__inspect=True,
+                           links=link("Open retained event", "/d/investigation?var-session=${session:percentencode}"
+                                      + "&var-event=${__value.raw}" + f"&viewPanel={EVENT_PANEL}" + RANGE + CONTEXT))
+                           for name in ("source_event", "target_event")))),
+        panel("Observed Effects", "effects", "time target resource effect pre_drop affected event", grid(0, 44, 24, 7),
+              "Records changes to virtual state. Select an effect to see its SQL and response.",
               styles=(override("effect", links=event_link), hide_event)),
-        panel("Related Sessions", "linked", "time session relationship reference reason", grid(12, 30, 12, 8),
-              "Explicit links in this session and matches among the newest 200 index entries. Source matches are shared attributes.",
+        panel("Submitted and Extracted Indicators", "indicators", "time kind value provenance outcome event", grid(0, 51, 24, 7),
+              "A submitted URL records a request. Decoded-input hashes cover retained input evidence. Downloaded bytes are unavailable.",
+              styles=(override("value", custom__width=390, custom__inspect=True, links=event_link), hide_event)),
+        panel("Coverage Gaps", "coverage-gaps", "gap count continued example later event", grid(0, 58, 24, 7),
+              "Counts may overlap. Later retained SQL records continuation within this session.",
+              styles=(override("example", custom__width=440, custom__inspect=True, links=event_link), hide_event)),
+        panel("Related Sessions", "linked", "time session relationship reference reason", grid(0, 65, 24, 7),
+              "Explicit credential links and shared attributes among the newest 200 index entries. Shared credentials or source fingerprints establish a match on that field.",
               styles=(override("session", custom__width=145, custom__inspect=True, links=link("Open related session", SESSION + CONTEXT)),)),
-        section("Event Evidence", 38),
-        evidence("Selected Retained Event", "event", "event session timestamp details", grid(0, 39, 24, 6),
-                 "Choose a query response, lifecycle event, observation or effect. Inspect Details for the retained payload.",
+        section("Event Evidence", 72),
+        evidence("Selected Retained Event", "event", "selection time event session details", grid(0, 73, 24, 7),
+                 "Inspect Details to read the retained sanitized payload. You can also paste an Event ID above.",
                  params=SELECTED + "&event=${event:percentencode}", styles=(
                      override("details", custom__inspect=True, custom__width=420), override("event", custom__inspect=True))),
     ])
@@ -229,7 +254,7 @@ def investigation():
 
 def dashboards(include_scaling=True):
     selected = page("investigation", investigation(), filters(True) + [
-        variable("session", "Session ID"), variable("event", "Event ID", hidden=True)], include_scaling)
+        variable("session", "Session ID"), variable("event", "Event ID")], include_scaling)
     selected["links"].insert(0, dict(type="link", title="Return to Session Explorer",
                                     url="/d/sessions?" + RANGE[1:] + CONTEXT))
     return {"security": page("security", overview(), [], include_scaling),

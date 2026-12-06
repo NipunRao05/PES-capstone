@@ -49,16 +49,19 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn('Evidence Store is disabled', dashboard['panels'][-1]['options']['content'])
         self.assertNotIn('honeypot_query_outcomes_total', str(dashboard))
 
-    def test_investigation_preserves_six_visible_columns_and_retained_event_navigation(self):
+    def test_investigation_exposes_behavior_and_retained_event_navigation(self):
         artifacts = self.model()
         dashboard = artifacts['grafana/dashboards/investigation.json']
-        panel = next(item for item in dashboard['panels'] if item['title'] == 'Recorded SQL')
+        panel = next(item for item in dashboard['panels'] if item['title'] == 'Observed Activity Timeline')
         columns = [column['text'] for column in panel['targets'][0]['columns']]
-        self.assertEqual(columns, ['Time', 'Operation', 'Target', 'SQL Statement', 'Outcome', 'Response', 'Event ID'])
+        self.assertEqual(columns, ['Time', 'Behavior', 'SQL Target', 'SQL Statement', 'Outcome', 'Response', 'Effect', 'Event ID'])
         overrides = {item['matcher']['options']: item['properties'] for item in panel['fieldConfig']['overrides']}
         self.assertIn({'id': 'custom.hidden', 'value': True}, overrides['Event ID'])
         self.assertIn('var-event=', str(overrides['Response']))
         self.assertEqual(panel['targets'][0]['columns'][0]['type'], 'timestamp_epoch')
+        details = next(item for item in dashboard['panels'] if item['title'] == 'Selected Retained Event')
+        self.assertEqual(details['id'], 90)
+        self.assertIn('event=${event:percentencode}', details['targets'][0]['url'])
         self.assertEqual({item['title'] for item in dashboard['links'] if item['title'] != 'Return to Session Explorer'},
                          {'Security Overview', 'Session Explorer', 'Session Investigation', 'Platform Health', 'Scaling Analytics'})
 

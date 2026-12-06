@@ -99,7 +99,8 @@ alone does not prove database authentication; the next checks exercise real logi
 | Interface | Address / use |
 | --- | --- |
 | Grafana | http://127.0.0.1:3000/login — sign in as admin using GRAFANA_ADMIN_PASSWORD from .env |
-| Primary dashboard | http://127.0.0.1:3000/d/honeypot-operations — open after signing in |
+| Security Overview | http://127.0.0.1:3000/d/security — start an evidence investigation after signing in |
+| Platform Health | http://127.0.0.1:3000/d/honeypot-operations — check the service and telemetry pipeline |
 | Prometheus targets | http://127.0.0.1:9096/targets — all enabled targets should be UP |
 | Evidence readiness | http://127.0.0.1:8011/readyz |
 | Replay readiness | http://127.0.0.1:8012/readyz |
@@ -155,7 +156,52 @@ Refresh Grafana after a scrape interval. Created/reused principals, return-sessi
 links, verified query outcomes and session distributions should reflect traffic.
 Existing historical metrics are not expected to start at zero.
 
-## 7. Stop or resume without losing data
+## 7. Investigate the two local demos in Grafana
+
+Start the stack through the launcher in section 3. For an existing local stack,
+rebuild the Evidence Store after changing the console projection.
+
+~~~powershell
+& $py scripts/honeypot.py compose up -d --build --no-deps evidence-store
+& $py scripts/validate_mysql_demo1.py
+$env:PGSSLMODE = 'disable'
+psql -X -h 127.0.0.1 -p 15432 -U postgres -d brightcart_prod -f demo/postgres_host_attempt.sql
+~~~
+
+Use the configured PostgreSQL decoy password when prompted. The MySQL validator
+uses the configured decoy credential and requires the MySQL CLI on PATH. Both
+scenarios use the private listeners and appear as **Operator Validation**.
+
+1. Open [Security Overview](http://127.0.0.1:3000/d/security) and select a time
+   range covering the runs. Compare object read and change counts. In **Notable
+   Events**, select a session to open the triggering event.
+2. From [Session Explorer](http://127.0.0.1:3000/d/sessions), open the longer
+   connection for each demo. Read the timeline from oldest to newest. The
+   MySQL run shows customer reads, a simulated drop, SQL errors and subsequent
+   statements. The PostgreSQL run shows metadata, an aggregate read, table
+   creation, a host-command request and inspection of a simulated file.
+3. Use **Derived Event Relationships** to open either evidence ID. The
+   MySQL link matches an explicit relation reference. The PostgreSQL inspection
+   matches a retained virtual path. Metadata ordering shows sequence alone.
+   **Coverage Gaps** counts later retained SQL and shows a linked example.
+
+SQL, error codes and submitted indicators come from sanitized records. Effects
+describe fictional state where the simulator recorded a change. The console
+does not retain result rows or recover redacted commands and identifiers.
+Unclassified SQL includes shapes beyond the bounded extraction, such as CTEs
+and multi-statement messages. A submitted URL records a retrieval request.
+The demo performs no external fetch.
+
+### Future Public Exposure: Research Questions
+
+A future approved study could ask which sequences occur on ordinary listeners,
+which payloads and indicators are submitted, how often SQL continues after an
+unsupported command or rejection, and which simulator gaps recur. Compare
+repeat behavior using explicit retained references and state the observation
+window and retention limits. The local replays establish the measurement path.
+They supply no estimate of real-world prevalence.
+
+## 8. Stop or resume without losing data
 
 ~~~powershell
 & $py scripts/honeypot.py compose stop

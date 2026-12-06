@@ -1,6 +1,47 @@
 from console import activity_window, outcome, related_rows, sql_row, summarize
 
 
+def test_retained_sql_structure_keeps_objects_and_program_requests_distinct():
+    statements = [
+        ('SELECT COUNT(*) FROM (SELECT * FROM "Sales"."Customer List") AS c', 'SELECT', '"Sales"."Customer List"', 'Aggregate read'),
+        ('SELECT version()', 'SELECT', None, 'Server metadata read'),
+        ('SELECT EXTRACT(YEAR FROM created_at) FROM customers', 'SELECT', 'customers', 'Data read'),
+        ('COPY items FROM PROGRAM \'hostname\'', 'COPY', 'items', 'Host command requested'),
+        ('COPY items FROM \'from program\'', 'COPY', 'items', 'Copy data'),
+        ('DROP TABLE `Retail`.`Customers`', 'DROP', 'Retail.Customers', 'Destructive SQL observed'),
+        ('DELETE FROM customers', 'DELETE', 'customers', 'Destructive SQL observed'),
+        ('SELECT * FROM accounts() AS a', 'SELECT', None, 'Data read'),
+        ("SELECT * FROM '[REDACTED]'.customers", 'SELECT', None, 'Data read'),
+        ("SELECT 1; DROP TABLE customers", 'Unknown', None, 'Unclassified SQL'),
+    ]
+    for statement, verb, relation, behavior in statements:
+        row = sql_row({'query_raw': statement, 'protocol': 'mysql' if '`' in statement else 'postgres'})
+        assert (row['operation'], row['target'], row['behavior']) == (verb, relation, behavior)
+
+
+def test_relationships_and_coverage_use_retained_ids_and_explicit_same_resource():
+    from console import session_analysis
+
+    def query(i, sql, host=None, success=True):
+        return dict(query_raw=sql, protocol='postgres', event_id=str(i), timestamp=f'2026-12-04T10:00:0{i}.000001Z',
+                    response=dict(outcome_verified=True, success=success, authority='deception', host_operation=host))
+
+    rows = [query(0, 'SELECT version()'), query(1, 'SELECT COUNT(*) FROM customers'),
+            query(2, 'DROP TABLE customers', success=False),
+            query(3, "COPY scratch FROM PROGRAM 'touch /tmp/example'", dict(status='simulated', operation='filesystem_change',
+                  effect='synthetic_file_created', resource='/tmp/example')),
+            query(4, "COPY scratch FROM PROGRAM 'stat /tmp/other'", dict(status='unsupported', operation='filesystem_inspection',
+                  resource='/tmp/other'), success=False),
+            query(5, "COPY scratch FROM PROGRAM 'stat /tmp/example'", dict(status='simulated', operation='filesystem_inspection',
+                  resource='/tmp/example')), query(6, 'UNRECOGNIZED')]
+    analysis = session_analysis(dict(session_id='s', queries=rows))
+    assert [(r['source_event'], r['target_event']) for r in analysis['relationships']] == [('0', '1'), ('1', '2'), ('3', '3'), ('3', '5')]
+    gaps = {row['gap']: row for row in analysis['coverage-gaps']}
+    assert gaps['SQL error']['continued'] == 2
+    assert gaps['Unsupported virtual behavior']['event'] == '4'
+    assert gaps['Unclassified SQL']['continued'] == 0
+
+
 def test_authentication_requires_an_explicit_auth_outcome():
     record = {"session_id": "fixture", "connection_events": [], "queries": []}
     assert summarize(record)["authentication"] == "Unknown"
