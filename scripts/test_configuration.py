@@ -70,7 +70,7 @@ class ConfigurationTests(unittest.TestCase):
         for name in ('pgproxy', 'mysqlproxy'):
             environment = services[name]['environment']
             self.assertEqual(environment['HONEYPOT_WORLD_ID'], 'brightcart_retail_v1')
-            self.assertEqual(environment['HONEYPOT_WORLD_VERSION'], '1')
+            self.assertEqual(environment['HONEYPOT_WORLD_VERSION'], '2')
             self.assertEqual(environment['DECEPTION_DATABASE'], 'brightcart_prod')
         self.assertEqual(services['postgres']['environment']['POSTGRES_DB'], 'testdb')
         self.assertEqual(services['mysql']['environment']['MYSQL_DATABASE'], 'testdb')

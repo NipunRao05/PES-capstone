@@ -235,13 +235,14 @@ class PersistentStateTests(PrincipalTests):
                              database=api.visible_database_name())
         sql = 'select stock_qty from products where product_id = 1'
         baseline = self.q(sql)['rows']
-        self.assertEqual(baseline, [{'stock_qty': 207}])
+        base_stock = api._generator.retail_rows('products')[0]['stock_qty']
+        self.assertEqual(baseline, [{'stock_qty': base_stock}])
         self.assertEqual(self.q('update products set stock_qty = 400 where product_id = 1')['affected_rows'], 1)
         api._mutations.cleanup_session('s1')
         self.native('s2')
         self.assertEqual(self.q('select database()', 's2')['rows'], [{'database()': 'brightcart_prod'}])
         self.assertEqual(self.q(sql, 's2')['rows'], [{'stock_qty': 400}])
-        self.assertEqual(api._generator.retail_rows('products')[0]['stock_qty'], 207)
+        self.assertEqual(api._generator.retail_rows('products')[0]['stock_qty'], base_stock)
     def test_concurrent_commit_conflict_and_unsupported_operation(self):
         self.q('begin');self.q('update employees set salary = 10101 where id = 1')
         self.native('s2');self.q('update employees set salary = 20202 where id = 1','s2')

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
 import json
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -32,14 +33,16 @@ def test_default_catalog_exposes_brightcart_tables_in_contract_order():
 
 
 def test_fixture_relationships_and_money_reconcile():
-    from generator import DataGenerator
+    from base_world import RETAIL_WORLD
+    from retail_fixture import CITIES, retail_tables
 
-    generator = DataGenerator()
-    tables = {table: generator.retail_rows(table) for table in TABLE_COUNTS}
+    tables = retail_tables()
     assert {table: len(rows) for table, rows in tables.items()} == TABLE_COUNTS
     snapshot = {table: [dict(row) for row in rows] for table, rows in tables.items()}
+    for row in snapshot["customers"]:
+        del row["email"]
     encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    assert sha256(encoded).hexdigest() == "f1e68c1cc258d1a7f44bd84ebb0220e9de91fe572a20ececdf4c77cae827e9fd"
+    assert sha256(encoded).hexdigest() == "3f8b1307094a344ea573f236c4e50cb04416be4c2722b4ea3b62c50dfa71452e"
     loader = SchemaLoader()
     for table, rows in tables.items():
         columns = loader.get_columns("brightcart_retail", table)
@@ -54,26 +57,45 @@ def test_fixture_relationships_and_money_reconcile():
                 assert all(isinstance(value, str) and Decimal(value).as_tuple().exponent == -2 for value in values)
 
     customers = {row["customer_id"]: row for row in tables["customers"]}
+    assert {row["status"] for row in customers.values()} == {"active", "inactive"}
+    localities = {(city, state, pin) for city, state, pins, _ in CITIES for pin in pins}
+    assert {(row["city"], row["state"], row["postal_code"]) for row in customers.values()} <= localities
+    assert len({row["postal_code"] for row in customers.values()}) > len(CITIES)
     assert len({row["email"] for row in customers.values()}) == 600
-    assert all(row["email"].endswith("@example.invalid") and row["phone"].startswith("SYN-NONDIAL-")
-               for row in customers.values())
+    assert len({row["phone"] for row in customers.values()}) == 600
+    domains = RETAIL_WORLD["organization"]["email_domains"]
+    assert {row["email"].partition("@")[2] for row in customers.values()} == set(domains)
+    for row in customers.values():
+        local, _, _ = row["email"].partition("@")
+        assert any(row[field].lower() in local for field in ("first_name", "last_name"))
+        assert re.fullmatch(r"\+91 [6-9]\dXXX X\d{4}", row["phone"])
     products = {row["product_id"]: row for row in tables["products"]}
     assert len({row["product_name"] for row in products.values()}) == 120
+    assert len({row["sku"] for row in products.values()}) == 120
+    assert all(not re.fullmatch(r"BC-\d+", row["sku"]) for row in products.values())
     orders = {row["order_id"]: row for row in tables["orders"]}
     assert Counter(row["status"] for row in orders.values()) == {
         "placed": 250, "cancelled": 200, "paid": 250, "shipped": 400,
         "delivered": 600, "refunded": 100,
     }
     subtotals = defaultdict(Decimal)
+    basket_products = defaultdict(set)
     for item in tables["order_items"]:
         assert item["product_id"] in products and item["order_id"] in orders
+        assert item["product_id"] not in basket_products[item["order_id"]]
+        basket_products[item["order_id"]].add(item["product_id"])
         assert item["quantity"] > 0
         assert Decimal(item["line_total"]) == item["quantity"] * Decimal(item["unit_price"])
         subtotals[item["order_id"]] += Decimal(item["line_total"])
     assert subtotals.keys() == orders.keys()
+    assert len({len(product_ids) for product_ids in basket_products.values()}) == 6
     payments = {row["order_id"]: row for row in tables["payments"]}
     shipments = {row["order_id"]: row for row in tables["shipments"]}
     assert len(payments) == 1350 and len(shipments) == 1100
+    assert len({row["reference"] for row in payments.values()}) == 1350
+    assert len({row["tracking_ref"] for row in shipments.values()}) == 1100
+    assert all(not row["reference"].startswith("BCPAY-") for row in payments.values())
+    assert all(not row["tracking_ref"].startswith("BCSHIP-") for row in shipments.values())
     assert payments.keys() <= orders.keys() and shipments.keys() <= orders.keys()
     for order_id, order in orders.items():
         assert order["placed_at"] >= customers[order["customer_id"]]["joined_at"]
@@ -88,7 +110,7 @@ def test_fixture_relationships_and_money_reconcile():
             assert payment["amount"] == order["total_amount"] and payment["paid_at"] >= order["placed_at"]
             assert payment["status"] == ("refunded" if status == "refunded" else "captured")
         if shipment := shipments.get(order_id):
-            assert shipment["shipped_at"] >= order["placed_at"]
+            assert shipment["shipped_at"] > payments[order_id]["paid_at"]
             if status == "shipped":
                 assert shipment["delivered_at"] is None
             else:
@@ -97,7 +119,9 @@ def test_fixture_relationships_and_money_reconcile():
     backups = tables["backup_history"]
     assert Counter(row["status"] for row in backups) == {"success": 43, "failed": 2}
     assert backups[-1]["status"] == "success"
-    assert all("archive.example.invalid/brightcart/" in row["storage_hint"] for row in backups)
+    assert all(row["finished_at"] > row["started_at"] for row in backups)
+    assert all(row["storage_hint"].startswith("https://vault.brightcart.example/") for row in backups)
+    assert all(("/logs/" in row["storage_hint"]) == (row["status"] == "failed") for row in backups)
 
 
 @pytest.fixture
@@ -129,10 +153,13 @@ def decide(monkeypatch):
 
 @pytest.mark.parametrize("protocol", ["mysql", "postgres"])
 def test_reads_are_identical_across_fresh_connections_and_support_keys(decide, protocol):
+    from retail_fixture import retail_tables
+
     first = decide("SELECT customer_id, email FROM customers LIMIT 8", protocol)
     second = decide("SELECT customer_id, email FROM customers LIMIT 8", protocol, "brightcart-b")
     assert first["rows"] == second["rows"] == [
-        {"customer_id": i, "email": f"customer{i:04d}@example.invalid"} for i in range(1, 9)
+        {"customer_id": row["customer_id"], "email": row["email"]}
+        for row in retail_tables()["customers"][:8]
     ]
     key = decide("SELECT customer_id FROM customers WHERE customer_id = 601", protocol)
     assert key["rows"] == [] and key["columns"] == ["customer_id"]

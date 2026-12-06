@@ -1,13 +1,19 @@
 schema: brightcart_retail
 world_id: brightcart_retail_v1
-world_version: 1
+world_version: 2
 fixture_seed: 20261130
 server_personas:
   postgres: '16.15'
   mysql: '8.0.46'
 organization:
   name: Brightcart Retail
-  email_domain: example.invalid
+  email_domains:
+    - daymail.in
+    - postboxmail.net
+    - inboxlane.com
+    - cloudletter.co.in
+    - mailnest.net
+    - swiftmail.in
   hostname: brightcart-db-01
   environment: retail-operations
   reference_date: '2026-11-30T12:00:00+05:30'
