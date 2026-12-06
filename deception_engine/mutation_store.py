@@ -81,6 +81,24 @@ class MutationStore:
             pipe.delete(self._key(session_id, table))
             pipe.execute()
 
+    def update_catalog(self, session_id: str, operation):
+        """Commit a scratch statement's rows and host overlay together."""
+        if principal_seed.get():
+            raise ValueError("Transient catalog is restricted to ordinary connections")
+        self.catalog(session_id)  # Renew the existing connection lease when due.
+        key = CATALOG_PREFIX + session_id
+        with self._redis.pipeline() as pipe:
+            pipe.watch(key)
+            raw = pipe.get(key)
+            catalog = json.loads(raw) if raw else {}
+            result = operation(catalog)
+            if result.mode == "fake" and result.command:
+                pipe.multi()
+                pipe.setex(key, REDIS_TTL_SECONDS, json.dumps(catalog))
+                pipe.set(LEASE_PREFIX + session_id, str(time.time()), ex=REDIS_TTL_SECONDS, nx=True)
+                pipe.execute()
+            return result
+
     def _start_lease(self, session_id: str) -> None:
         if not principal_seed.get() and not self._redis.get(LEASE_PREFIX + session_id):
             self._redis.setex(LEASE_PREFIX + session_id, REDIS_TTL_SECONDS, str(time.time()))

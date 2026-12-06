@@ -39,6 +39,8 @@ class DecisionResponse:
     simulated_effect: Optional[str] = None
     pre_drop_logical_row_count: Optional[int] = None
     fixture_contact: Optional[str] = None
+    command: Optional[str] = None  # Bounded PostgreSQL command-only response.
+    host_operation: Optional[dict] = None
     columns:     list[str] = field(default_factory=list)
     column_types: list[str] = field(default_factory=list)
     source_table: str = ""  # Validated relation for base-column wire metadata.

@@ -38,6 +38,7 @@ from generator import DataGenerator
 from models import DecisionRequest, DecisionResponse
 from mutation_store import MutationStore
 import mysql_session_view as mysql_view
+import postgres_host
 from schema_loader import SchemaLoader
 from live_trace import producer, current as finalized_trace
 from query_replay import replay
@@ -684,6 +685,11 @@ async def decide(request: Request, body: dict = Body(...)) -> JSONResponse:
     schema_name = _schema_loader.schema_for_database(req.database)
     req.database = visible_database_name()
 
+    if req.protocol == "postgres" and not principal_seed.get() and not req.username.lower().startswith("fake_"):
+        host_response = await _decide_postgres_host(req, schema_name)
+        if host_response is not None:
+            return host_response
+
     if req.protocol == "mysql" and schema_name == RETAIL_SCHEMA and not principal_seed.get():
         try:
             req.view = mysql_view.SessionCatalog(_schema_loader, schema_name, _mutations.catalog(req.session_id))
@@ -863,16 +869,15 @@ def _is_pg_catalog_query(query: str) -> bool:
     )
 
 
-def _stable_relation_oid(schema_name: str, table_name: str) -> int:
-    tables = list(_schema_loader.get_all_tables(schema_name))
+def _stable_relation_oid(schema_name: str, table_name: str, loader) -> int:
+    tables = list(loader.get_all_tables(schema_name))
     return 80000 + tables.index(table_name) if table_name in tables else 0
 
 
-def _table_for_relation_oid(schema_name: str, oid: int) -> str:
-    for table_name in _schema_loader.get_all_tables(schema_name):
-        if _stable_relation_oid(schema_name, table_name) == oid:
-            return table_name
-    return ""
+def _table_for_relation_oid(schema_name: str, oid: int, loader) -> str:
+    tables = list(loader.get_all_tables(schema_name))
+    index = oid - 80000
+    return tables[index] if 0 <= index < len(tables) else ""
 
 
 def _pg_catalog_requested_table(query: str) -> str:
@@ -894,7 +899,8 @@ async def _handle_postgres_catalog(
 ) -> JSONResponse:
     r"""Serve only the catalog shapes used by pg_tables and psql \dt/\d."""
     depth = _exposure.get_depth(req.session_id)
-    visible = _schema_loader.get_tables_at_depth(schema_name, depth)
+    loader = _request_schema(req)
+    visible = loader.get_tables_at_depth(schema_name, depth)
 
     if "pg_tables" in query:
         rows = [
@@ -935,7 +941,7 @@ async def _handle_postgres_catalog(
     if "pg_catalog.pg_class" in query:
         if "c.relchecks" in query:
             oid_match = re.search(r"\bc\.oid\s*=\s*'?([0-9]+)'?", query, re.I)
-            table = _table_for_relation_oid(schema_name, int(oid_match.group(1))) if oid_match else ""
+            table = _table_for_relation_oid(schema_name, int(oid_match.group(1)), loader) if oid_match else ""
             rows = []
             if table in visible:
                 rows = [{
@@ -984,7 +990,7 @@ async def _handle_postgres_catalog(
         else:
             columns = ["oid", "nspname", "relname"]
             rows = [
-                {"oid": _stable_relation_oid(schema_name, table), "nspname": DEFAULT_SCHEMA, "relname": table}
+                {"oid": _stable_relation_oid(schema_name, table, loader), "nspname": DEFAULT_SCHEMA, "relname": table}
                 for table in selected
             ]
             types = ["integer", "text", "text"]
@@ -996,11 +1002,11 @@ async def _handle_postgres_catalog(
 
     if "pg_catalog.pg_attribute" in query:
         oid_match = re.search(r"attrelid\s*=\s*'?([0-9]+)'?", query, re.I)
-        table = _table_for_relation_oid(schema_name, int(oid_match.group(1))) if oid_match else ""
+        table = _table_for_relation_oid(schema_name, int(oid_match.group(1)), loader) if oid_match else ""
         if table not in visible:
             table = ""
         rows = []
-        for column in _schema_loader.get_columns(schema_name, table) if table else []:
+        for column in loader.get_columns(schema_name, table) if table else []:
             rows.append({
                 "Column": column["name"],
                 "Type": _column_sql_type(column),
@@ -1323,7 +1329,7 @@ async def _handle_information_schema(
             schema_name, depth, table_schema=table_schema, table_catalog=database,
         )
 
-    invalid = None if isinstance(loader, mysql_view.SessionCatalog) else _validate_metadata_sql(req, fp, available)
+    invalid = None if req.protocol == "mysql" and isinstance(loader, mysql_view.SessionCatalog) else _validate_metadata_sql(req, fp, available)
     if invalid is not None:
         return invalid
 
@@ -1862,6 +1868,42 @@ async def _handle_mutation(
         explanation=f"Mutation recorded: {fp[:30]} — {affected} rows affected",
         strategy_id="D6",
     ), producer_action='managed_mutation')
+
+
+@producer(lambda api, args: "D6" if postgres_host.SPECIAL.match(args[0].query_raw.lstrip()) else "D0")
+async def _decide_postgres_host(req, schema_name):
+    sql = req.query_raw.strip()
+    special = postgres_host.SPECIAL.match(sql)
+    if not special and (not req.table or not sql.lower().startswith("select")):
+        return None
+
+    def operation(catalog):
+        return postgres_host.statement(sql, catalog, idle=req.transaction_state == "idle",
+                                       base_relation=lambda name: bool(_schema_loader.get_table(schema_name, name)))
+
+    try:
+        if special:
+            response = _mutations.update_catalog(req.session_id, operation)
+        else:
+            catalog = _mutations.catalog(req.session_id)
+            response = operation(catalog)
+            if response is None and (catalog.get(req.table) or {}).get("pg_scratch"):
+                response = postgres_host.rejected("0A000", "Unsupported scratch query")
+            if response is None and (_is_pg_catalog_query(req.query_normalized) or req.table in {"tables", "columns"}):
+                scratch = {name: definition for name, definition in catalog.items()
+                           if definition and definition.get("pg_scratch")}
+                if scratch:
+                    req.view = mysql_view.SessionCatalog(_schema_loader, schema_name, scratch)
+    except redis.RedisError:
+        # A write acknowledgement can be lost. Leave the outcome unspecified.
+        evidence = postgres_host.failed_copy(sql, "storage_unavailable")
+        return _json_response(postgres_host.rejected("58000", "Session data is unavailable", evidence),
+                              producer_action="statement_error")
+    if response is None:
+        return None
+    action = "statement_error" if response.mode == "block" else (
+        "managed_mutation" if response.command else "baseline_response")
+    return _json_response(response, producer_action=action)
 
 
 # ─── Session lifecycle ────────────────────────────────────────────────────────

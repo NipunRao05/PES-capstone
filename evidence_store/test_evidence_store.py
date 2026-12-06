@@ -59,12 +59,33 @@ from main import (
     canonical_timestamp,
     decode_json_object,
     kafka_event_id,
+    postgres_wire_result,
     redact_query,
     sanitize_artifact,
     stable_id,
     timestamp_score,
     validate_artifact_link,
 )
+
+
+def test_postgres_host_evidence_keeps_delivery_and_fictional_state_distinct():
+    from console import sql_row
+
+    payload = dict(authority="deception", outcome_verified=True, success=True, command_tag="COPY 0",
+                   host_operation=dict(status="simulated", operation="launch_attempt",
+                                       effect="assumed_process_recorded", unknown="program_behaviour",
+                                       resource="/tmp/example", arbitrary="must be dropped",
+                                       outcome="supported", exit_status=0,
+                                       indicators=[dict(type="program_path", value="/tmp/example", provenance="extracted")]))
+    response = postgres_wire_result(payload)
+    assert response["command_tag"] == "COPY 0"
+    assert response["host_operation"]["actual_host_effect"] == "none"
+    assert "arbitrary" not in response["host_operation"]
+    assert response["host_operation"]["indicators"] == [dict(type="program_path", value="/tmp/example",
+                                                             provenance="extracted", source_operation="launch_attempt")]
+    row = sql_row({"response": {**response, "authority": "deception", "outcome_verified": True, "success": True}})
+    assert row["response"] == "COPY 0 · Simulated launch attempt"
+    assert "command_tag" not in postgres_wire_result({**payload, "outcome_verified": False})
 
 
 class MemoryRedis:

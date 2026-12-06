@@ -32,6 +32,7 @@ type QueryEvent struct {
 	WorldID      string `json:"world_id,omitempty"`
 	WorldVersion int    `json:"world_version,omitempty"`
 	QueryCorrelation
+	HostResponse
 	principal.Context
 	PostReturnExplorationDepth int
 	SessionID                  string
@@ -63,6 +64,7 @@ type QueryEvent struct {
 // QueryOutcome is attached only after a deterministic result is known.
 type QueryOutcome struct {
 	QueryCorrelation
+	HostResponse
 	PostReturnExplorationDepth int
 	Verified                   bool
 	Success                    bool
@@ -72,6 +74,32 @@ type QueryOutcome struct {
 	StrategyID                 string
 	DeceptionProfile           string
 	IsTrap                     bool
+}
+
+type HostOperation struct {
+	Operation     string          `json:"operation"`
+	Status        string          `json:"status"`
+	Resource      string          `json:"resource,omitempty"`
+	Unknown       string          `json:"unknown,omitempty"`
+	Effect        string          `json:"effect,omitempty"`
+	Encoding      string          `json:"encoding,omitempty"`
+	DecodedSHA256 string          `json:"decoded_sha256,omitempty"`
+	Intent        string          `json:"intent,omitempty"`
+	Outcome       string          `json:"outcome,omitempty"`
+	Provenance    string          `json:"provenance,omitempty"`
+	ExitStatus    *int            `json:"exit_status,omitempty"`
+	Indicators    []HostIndicator `json:"indicators,omitempty"`
+}
+
+type HostIndicator struct {
+	Type       string `json:"type"`
+	Value      string `json:"value"`
+	Provenance string `json:"provenance"`
+}
+
+type HostResponse struct {
+	HostOperation *HostOperation `json:"host_operation,omitempty"`
+	CommandTag    string         `json:"command_tag,omitempty"`
 }
 
 // Interceptor captures query events from the protocol stream.
@@ -131,6 +159,7 @@ func (i *Interceptor) InterceptSimpleOutcome(sess *session.Session, sql string, 
 		Context:                    snap.Context,
 		PostReturnExplorationDepth: outcome.PostReturnExplorationDepth,
 		QueryCorrelation:           outcome.QueryCorrelation,
+		HostResponse:               outcome.HostResponse,
 		Timestamp:                  time.Now(),
 		ClientIP:                   snap.ClientIP,
 		Username:                   snap.Username,

@@ -205,7 +205,7 @@ def investigation():
         panel("Operation Composition", "session-composition", "category count", grid(15, 14, 9, 4), kind="barchart"),
         section("SQL Activity", 18),
         panel("Recorded SQL", "sql", "time operation target sql outcome response event", grid(0, 19, 24, 10),
-              "Available retained SQL for this connection. Inspect the statement or select Response for event evidence.",
+              "Select Response for retained evidence. PostgreSQL host operations model fictional state. No host programs ran and no external content was fetched.",
               styles=(override("sql", custom__width=445, custom__inspect=True), override("operation", custom__width=92),
                       override("outcome", custom__width=110, mappings=[{"type": "value", "options": colors}],
                                custom__cellOptions={"type": "color-text"}),

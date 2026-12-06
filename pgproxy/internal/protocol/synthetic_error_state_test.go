@@ -51,7 +51,17 @@ func newErrorStateFixture(t *testing.T) *errorStateFixture {
 		var body map[string]interface{}
 		json.NewDecoder(r.Body).Decode(&body)
 		sql, _ := body["query_normalized"].(string)
-		if strings.Contains(sql, "invalid") {
+		if sql == "create table witness (line text)" {
+			w.Write([]byte(`{"mode":"fake","command":"create_table"}`))
+		} else if body["query_raw"] == "COPY witness FROM PROGRAM 'Probe-X'" {
+			w.Write([]byte(`{"mode":"fake","command":"copy","affected_rows":1,"host_operation":{"operation":"host_inspection","status":"simulated"}}`))
+		} else if body["query_raw"] == "COPY witness FROM PROGRAM 'NoRows'" {
+			w.Write([]byte(`{"mode":"fake","command":"copy","affected_rows":0}`))
+		} else if body["query_raw"] == "COPY witness FROM PROGRAM 'BadReceipt'" {
+			w.Write([]byte(`{"mode":"fake","command":"copy","affected_rows":129}`))
+		} else if body["query_raw"] == "COPY witness FROM PROGRAM 'NoEngine'" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		} else if strings.Contains(sql, "invalid") {
 			w.Write([]byte(`{"mode":"block","sqlstate":"42601","error_msg":"unsupported synthetic statement"}`))
 		} else if strings.HasPrefix(sql, "update employees") {
 			f.overlay = 999
@@ -153,6 +163,10 @@ func (f *errorStateFixture) query(t *testing.T, sql string, status byte, code, t
 			t.Fatal(err)
 		}
 		switch m := msg.(type) {
+		case *pgproto3.RowDescription, *pgproto3.DataRow:
+			if strings.HasPrefix(tag, "COPY ") || tag == "CREATE TABLE" {
+				t.Fatalf("unexpected row response for %s", sql)
+			}
 		case *pgproto3.ErrorResponse:
 			gotCode = m.Code
 		case *pgproto3.CommandComplete:
@@ -166,6 +180,10 @@ func (f *errorStateFixture) query(t *testing.T, sql string, status byte, code, t
 				wantState := map[byte]string{'I': "idle", 'T': "in_transaction", 'E': "failed_transaction"}[status]
 				if event.TransactionState != wantState || event.Success != (code == "") {
 					t.Fatalf("inconsistent query event: %+v", event)
+				}
+				if sql == "COPY witness FROM PROGRAM 'Probe-X'" && (event.CommandTag != "COPY 1" ||
+					event.HostOperation == nil || event.HostOperation.Status != "simulated") {
+					t.Fatalf("missing host query outcome: %+v", event)
 				}
 			case <-time.After(time.Second):
 				t.Fatal("query outcome not emitted")

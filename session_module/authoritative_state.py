@@ -142,6 +142,8 @@ class AuthoritativeSessionState:
     outcome_verified_count: int = 0
     unverified_query_count: int = 0
     failed_query_count: int = 0
+    postgres_host_requests: int = 0
+    postgres_host_simulated: int = 0
     database_authority: str = ""
     last_query_fingerprint: str = ""
     last_error_code: str = ""
@@ -290,6 +292,12 @@ class AuthoritativeStateStore:
         state.query_count += 1
         state.session_depth = state.query_count
         state.last_query_fingerprint = str(raw.get("fingerprint") or "")[:128]
+        host = raw.get("host_operation")
+        if state.protocol == "postgres" and isinstance(host, dict) and host.get("status") in (
+            "simulated", "unsupported", "unavailable",
+        ):
+            state.postgres_host_requests += 1
+            state.postgres_host_simulated += int(host["status"] == "simulated")
         verified = raw.get("outcome_verified") is True
         if not verified:
             state.unverified_query_count += 1

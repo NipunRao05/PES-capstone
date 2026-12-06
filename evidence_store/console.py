@@ -20,6 +20,8 @@ EFFECTS = {
     "relation_dropped": "Recorded simulated relation deletion",
     "row_inserted": "Recorded synthetic row insertion",
 }
+HOST_EFFECTS = {"synthetic_file_created": "Simulated empty file created", "opaque_file_recorded": "Simulated opaque file record",
+                "assumed_process_recorded": "Assumed fictional process record"}
 
 
 def outcome(query):
@@ -57,7 +59,9 @@ def operation(query):
 
 
 def target(query):
-    return (query.get("response") or {}).get("touched_relation") or query.get("asset_id") or None
+    response = query.get("response") or {}
+    return (response.get("touched_relation") or (response.get("host_operation") or {}).get("resource")
+            or query.get("asset_id") or None)
 
 
 def effect(query):
@@ -65,7 +69,8 @@ def effect(query):
     value = response.get("simulated_effect")
     if outcome(query) == "Successful" and response.get("authority") == "deception" and value:
         return EFFECTS.get(value, "Recorded simulated effect · " + value)
-    return None
+    host = response.get("host_operation") or {}
+    return HOST_EFFECTS.get(host.get("effect")) if host.get("status") == "simulated" else None
 
 
 def sql_row(query):
@@ -82,7 +87,9 @@ def sql_row(query):
         if codes:
             display += " · " + " / ".join(codes)
     elif result == "Successful":
-        if wire in {"result_set", "ok"}:
+        if response.get("command_tag"):
+            display = response["command_tag"]
+        elif wire in {"result_set", "ok"}:
             display = "Result set" if wire == "result_set" else "OK"
             value = response.get("result_rows_sent" if wire == "result_set" else "rows_affected")
             if type(value) is int:
@@ -90,6 +97,11 @@ def sql_row(query):
         elif authority:
             display += " · " + authority
     verb, category = operation(query)
+    host = response.get("host_operation") or {}
+    if host:
+        display += f" · {host['status'].capitalize()} {host.get('operation', 'COPY attempt').replace('_', ' ')}"
+        if host.get("outcome") not in (None, "supported", "unsupported"):
+            display += f" · {host['outcome'].replace('_', ' ')}"
     return dict(time=timestamp(query.get("timestamp")), operation=verb, category=category,
                 target=target(query), sql=query.get("query_raw") or query.get("query_normalized"),
                 outcome=result, response=display, event=query.get("event_id"))
@@ -304,7 +316,7 @@ def install(app, runtime):
                          wire_result=q["response"].get("client_visible_result"), **{
                              field: q["response"].get(field) for field in ("authority", "simulated_effect",
                                  "rows_affected", "result_rows_sent", "pre_drop_logical_row_count",
-                                 "fixture_contact")
+                                 "fixture_contact", "command_tag", "host_operation")
                          }, relation=target(q), error=q["response"].get("error_code") or q["response"].get("sqlstate"))
                     for q in queries]
 

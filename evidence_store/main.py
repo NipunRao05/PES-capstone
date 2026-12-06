@@ -205,6 +205,52 @@ def mysql_wire_result(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def postgres_wire_result(payload: dict[str, Any]) -> dict[str, Any]:
+    if payload.get("authority") not in {"deception", "policy"}:
+        return {}
+    result = {}
+    tag = payload.get("command_tag")
+    if (payload.get("outcome_verified") is True and payload.get("success") is True
+            and isinstance(tag, str) and re.fullmatch(r"CREATE TABLE|(?:COPY|SELECT|UPDATE|DELETE|INSERT 0) [0-9]{1,9}", tag)):
+        result["command_tag"] = tag
+    operation = payload.get("host_operation")
+    if not isinstance(operation, dict) or operation.get("status") not in ("simulated", "unsupported", "unavailable"):
+        return result
+    host = {"status": operation["status"], "actual_host_effect": "none"}
+    for field in ("operation", "unknown", "effect", "intent", "encoding", "outcome", "provenance"):
+        value = operation.get(field)
+        if isinstance(value, str) and re.fullmatch(r"[a-z0-9_]{1,64}", value):
+            host[field] = value
+    digest = operation.get("decoded_sha256")
+    if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+        host["decoded_sha256"] = digest
+    if isinstance(operation.get("resource"), str):
+        host["resource"] = redact_query(operation["resource"][:160])
+    exit_status = operation.get("exit_status")
+    if type(exit_status) is int and 0 <= exit_status <= 255:
+        host["exit_status"] = exit_status
+    if isinstance(operation.get("indicators"), list):
+        from strategy_traces import event_correlation
+        correlation = event_correlation(payload).get("query_execution_id")
+        indicators = []
+        for item in operation["indicators"][:16]:
+            if isinstance(item, str):  # Historical publisher shape.
+                indicators.append(redact_query(item[:160]))
+            elif (isinstance(item, dict) and item.get("type") in
+                  ("url", "domain", "ip", "port", "path", "program", "program_path", "option", "destination")
+                  and item.get("provenance") in ("observed", "extracted") and isinstance(item.get("value"), str)):
+                indicator = {"type": item["type"], "value": redact_query(item["value"][:256]),
+                             "provenance": item["provenance"], "source_operation": host.get("operation")}
+                if correlation:
+                    indicator["query_execution_id"] = correlation
+                indicators.append(indicator)
+        host["indicators"] = indicators
+    if host["status"] == "simulated":
+        host["execution_mode"] = "simulated"
+    result["host_operation"] = host
+    return result
+
+
 def safe_json(value: str | None, default: Any) -> Any:
     if not value:
         return default
@@ -476,7 +522,7 @@ class EvidenceRepository:
 
         if topic in {"mysql-query-events", "pg-query-events"}:
             response = {
-                **(mysql_wire_result(payload) if topic == "mysql-query-events" else {}),
+                **(mysql_wire_result(payload) if topic == "mysql-query-events" else postgres_wire_result(payload)),
                 "outcome_verified": payload.get("outcome_verified") is True,
                 "success": payload.get("success") is True,
                 "authority": bounded_text(payload.get("authority"), 32).lower(),

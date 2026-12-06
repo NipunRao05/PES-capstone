@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -374,7 +375,7 @@ func (h *Handler) proxyLoop(ctx context.Context) error {
 			}
 			continue
 		}
-		if q, ok := clientMsg.(*pgproto3.Query); ok && principal.AccountSQL(q.String) {
+		if q, ok := clientMsg.(*pgproto3.Query); ok && !copyStatement.MatchString(q.String) && principal.AccountSQL(q.String) {
 			if err := h.servePrincipalQuery(ctx, q.String); err != nil {
 				return err
 			}
@@ -454,6 +455,10 @@ func (h *Handler) proxyLoop(ctx context.Context) error {
 					"query_bytes", len(q.String),
 				)
 				if err := h.sendPostgresDeceptionResult(dec, q.String); err != nil {
+					if dec.HostOperation != nil {
+						h.emitSimpleOutcome(q.String, interceptor.QueryOutcome{Authority: "deception",
+							HostResponse: interceptor.HostResponse{HostOperation: dec.HostOperation}})
+					}
 					return fmt.Errorf("send deception-engine fake result: %w", err)
 				}
 				if strings.EqualFold(dec.Mode, "fake") && isDeceptionMutationSQL(q.String) && h.currentTxStatus() == 'T' && dec.AffectedRows != nil && *dec.AffectedRows > 0 {
@@ -467,8 +472,13 @@ func (h *Handler) proxyLoop(ctx context.Context) error {
 						errorCode = "42601" // same fallback sent by sendPostgresDeceptionError
 					}
 				}
+				wire := interceptor.HostResponse{HostOperation: dec.HostOperation}
+				if success {
+					wire.CommandTag = string(dec.postgresCommandTag(q.String))
+				}
 				h.emitSimpleOutcome(q.String, interceptor.QueryOutcome{
-					Verified: true, Success: success, Authority: "deception",
+					HostResponse: wire,
+					Verified:     true, Success: success, Authority: "deception",
 					TransactionState: h.postgresTransactionState(), ErrorCode: errorCode,
 					StrategyID: dec.StrategyID, DeceptionProfile: dec.Profile, IsTrap: dec.IsTrap,
 				})
@@ -493,7 +503,11 @@ func (h *Handler) proxyLoop(ctx context.Context) error {
 			if err := h.sendPostgresDeceptionError("42501", "permission denied for statement"); err != nil {
 				return err
 			}
-			h.emitSimpleOutcome(q.String, interceptor.QueryOutcome{Verified: true, Success: false, Authority: "policy", TransactionState: h.postgresTransactionState(), ErrorCode: "42501"})
+			wire := interceptor.HostResponse{}
+			if copyStatement.MatchString(q.String) {
+				wire.HostOperation = &interceptor.HostOperation{Operation: "copy_attempt", Status: "unavailable"}
+			}
+			h.emitSimpleOutcome(q.String, interceptor.QueryOutcome{Verified: true, Success: false, Authority: "policy", TransactionState: h.postgresTransactionState(), ErrorCode: "42501", HostResponse: wire})
 			continue
 		}
 		backendMsg := clientMsg
@@ -787,6 +801,7 @@ type deceptionDecisionRequest struct {
 	interceptor.QueryCorrelation
 	SessionID        string  `json:"session_id"`
 	QueryNormalized  string  `json:"query_normalized"`
+	QueryRaw         string  `json:"query_raw,omitempty"`
 	Fingerprint      string  `json:"fingerprint"`
 	EventType        string  `json:"event_type"`
 	Phase            string  `json:"phase"`
@@ -800,23 +815,25 @@ type deceptionDecisionRequest struct {
 }
 
 type deceptionDecisionResponse struct {
-	Correlation  *interceptor.QueryCorrelation `json:"_correlation,omitempty"`
-	Mode         string                        `json:"mode"`
-	Rows         []map[string]interface{}      `json:"rows"`
-	Count        *int                          `json:"count"`
-	AffectedRows *int                          `json:"affected_rows"`
-	Columns      []string                      `json:"columns"`
-	ColumnTypes  []string                      `json:"column_types"`
-	Tables       []string                      `json:"tables"`
-	Databases    []string                      `json:"databases"`
-	LatencyMS    int                           `json:"latency_ms"`
-	ErrorMsg     string                        `json:"error_msg"`
-	ErrorCode    int                           `json:"error_code"`
-	SQLState     string                        `json:"sqlstate"`
-	Profile      string                        `json:"profile"`
-	StrategyID   string                        `json:"strategy_id"`
-	Explanation  string                        `json:"explanation"`
-	IsTrap       bool                          `json:"is_trap"`
+	Correlation   *interceptor.QueryCorrelation `json:"_correlation,omitempty"`
+	Mode          string                        `json:"mode"`
+	Rows          []map[string]interface{}      `json:"rows"`
+	Count         *int                          `json:"count"`
+	AffectedRows  *int                          `json:"affected_rows"`
+	Command       string                        `json:"command"`
+	HostOperation *interceptor.HostOperation    `json:"host_operation"`
+	Columns       []string                      `json:"columns"`
+	ColumnTypes   []string                      `json:"column_types"`
+	Tables        []string                      `json:"tables"`
+	Databases     []string                      `json:"databases"`
+	LatencyMS     int                           `json:"latency_ms"`
+	ErrorMsg      string                        `json:"error_msg"`
+	ErrorCode     int                           `json:"error_code"`
+	SQLState      string                        `json:"sqlstate"`
+	Profile       string                        `json:"profile"`
+	StrategyID    string                        `json:"strategy_id"`
+	Explanation   string                        `json:"explanation"`
+	IsTrap        bool                          `json:"is_trap"`
 }
 
 func (h *Handler) deceptionBreakerOpen() bool {
@@ -964,6 +981,7 @@ func (h *Handler) decideWithDeceptionEngine(ctx context.Context, sql, protocol s
 		QueryCorrelation: h.queryCorrelation,
 		SessionID:        safeSessionID(h),
 		QueryNormalized:  normalized,
+		QueryRaw:         sql,
 		Fingerprint:      deceptionFingerprint(normalized),
 		EventType:        "query",
 		Phase:            inferDeceptionPhase(normalized),
@@ -1032,6 +1050,15 @@ func (h *Handler) decideWithDeceptionEngine(ctx context.Context, sql, protocol s
 	if mode == "block" {
 		return &dec, true
 	}
+	if command := scratchCommand(sql); command != "" || dec.Command != "" {
+		if command == "" || command != dec.Command || len(dec.Columns) != 0 || len(dec.Rows) != 0 {
+			return nil, false
+		}
+		if command == "copy" && (dec.AffectedRows == nil || *dec.AffectedRows < 0 || *dec.AffectedRows > 128) {
+			return nil, false
+		}
+		return &dec, true
+	}
 
 	normalizeDecisionShape(&dec, protocol)
 	if len(dec.Columns) == 0 && !isDeceptionMutationSQL(normalized) {
@@ -1052,7 +1079,7 @@ func (h *Handler) sendPostgresDeceptionResult(dec *deceptionDecisionResponse, sq
 	rows := decisionRowsAsBytes(dec)
 	messages := make([]pgproto3.BackendMessage, 0, 3+len(rows))
 
-	if !isDeceptionMutationSQL(sql) {
+	if dec.Command == "" && !isDeceptionMutationSQL(sql) {
 		fields := make([]pgproto3.FieldDescription, 0, len(dec.Columns))
 		for index, col := range dec.Columns {
 			typeName := decisionColumnType(dec, index)
@@ -1071,11 +1098,7 @@ func (h *Handler) sendPostgresDeceptionResult(dec *deceptionDecisionResponse, sq
 			messages = append(messages, &pgproto3.DataRow{Values: row})
 		}
 	}
-	affectedRows := 0
-	if dec.AffectedRows != nil {
-		affectedRows = *dec.AffectedRows
-	}
-	messages = append(messages, &pgproto3.CommandComplete{CommandTag: postgresFakeCommandTag(sql, len(rows), affectedRows)})
+	messages = append(messages, &pgproto3.CommandComplete{CommandTag: dec.postgresCommandTag(sql)})
 	messages = append(messages, &pgproto3.ReadyForQuery{TxStatus: h.currentTxStatus()})
 
 	for _, msg := range messages {
@@ -1247,7 +1270,24 @@ func formatDecisionValue(value interface{}, typeName string) string {
 	}
 }
 
+var copyStatement = regexp.MustCompile(`(?i)^\s*copy\b`)
+var scratchCreate = regexp.MustCompile(`(?i)^\s*create\s+table\b`)
+
+func scratchCommand(sql string) string {
+	switch {
+	case copyStatement.MatchString(sql):
+		return "copy"
+	case scratchCreate.MatchString(sql):
+		return "create_table"
+	default:
+		return ""
+	}
+}
+
 func shouldConsultDeceptionEngine(sql string) bool {
+	if scratchCommand(sql) != "" {
+		return true // The engine checks the entire raw statement, including the literal.
+	}
 	q := normalizeDeceptionSQL(sql)
 	if q == "" || hasMultipleSimpleStatements(q) {
 		return false
@@ -1422,6 +1462,21 @@ func postgresFakeCommandTag(sql string, rowCount int, affectedRows int) []byte {
 		return []byte(fmt.Sprintf("DELETE %d", affectedRows))
 	default:
 		return []byte(fmt.Sprintf("SELECT %d", rowCount))
+	}
+}
+
+func (dec *deceptionDecisionResponse) postgresCommandTag(sql string) []byte {
+	affected := 0
+	if dec.AffectedRows != nil {
+		affected = *dec.AffectedRows
+	}
+	switch dec.Command {
+	case "create_table":
+		return []byte("CREATE TABLE")
+	case "copy":
+		return []byte(fmt.Sprintf("COPY %d", affected))
+	default:
+		return postgresFakeCommandTag(sql, len(dec.Rows), affected)
 	}
 }
 

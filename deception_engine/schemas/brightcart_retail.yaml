@@ -16,6 +16,46 @@ settings:
   database_name: brightcart_prod
   charset: utf8mb4
   currency: INR
+virtual_host:
+  os: {name: Ubuntu, id: ubuntu, release: '22.04.4 LTS'}
+  kernel: {name: Linux, release: 5.15.0-112-generic, build: '#122-Ubuntu SMP', machine: x86_64}
+  cpu: {model: Intel Xeon Silver 4310, cores: 4}
+  memory: {total_mib: 8192, available_mib: 6144, swap_mib: 1024}
+  disk: {device: /dev/vda1, total_mib: 102400, used_mib: 24576}
+  timestamp: '2026-11-30T06:30:00Z'
+  user: postgres
+  cwd: /var/lib/postgresql
+  environment: {LANG: C.UTF-8, PATH: '/usr/bin:/bin', SHELL: /bin/bash}
+  groups: {root: 0, postgres: 119}
+  users:
+    root: {uid: 0, group: root, home: /root}
+    postgres: {uid: 113, group: postgres, home: /var/lib/postgresql}
+  filesystem:
+    /: {mode: '0755'}
+    /etc: {mode: '0755'}
+    /etc/hostname: {mode: '0644', generated: hostname}
+    /etc/os-release: {mode: '0644', generated: os_release}
+    /etc/passwd: {mode: '0644', generated: passwd}
+    /etc/group: {mode: '0644', generated: group}
+    /proc: {mode: '0555'}
+    /proc/cpuinfo: {mode: '0444', generated: cpuinfo}
+    /proc/meminfo: {mode: '0444', generated: meminfo}
+    /root: {mode: '0700'}
+    /tmp: {mode: '1777'}
+    /var: {mode: '0755'}
+    /var/lib: {mode: '0755'}
+    /var/lib/postgresql: {mode: '0750', owner: postgres, group: postgres}
+    /var/lib/postgresql/README: {mode: '0640', owner: postgres, group: postgres, text: ['Brightcart database service data directory.']}
+  processes:
+    - {pid: 1, ppid: 0, user: root, program: systemd, argv: [/sbin/init], cwd: /, state: S}
+    - {pid: 1130, ppid: 1, user: postgres, program: postgres, argv: [postgres], cwd: /var/lib/postgresql, state: S}
+  policy:
+    writable_dirs: [/tmp]
+    assume_opaque_launch: true
+    launcher_pid: 1130
+    first_pid: 30000
+    max_resources: 16
+    max_output_lines: 128
 tables:
   customers:
     exposure_depth: 1

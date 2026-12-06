@@ -31,6 +31,7 @@ import (
 // Kafka key: session_id (guarantees ordering within a session)
 type RawEvent struct {
 	interceptor.QueryCorrelation
+	interceptor.HostResponse
 	PostReturnExplorationDepth int `json:"post_return_exploration_depth,omitempty"`
 	principal.Context
 	EventType        string `json:"event_type"` // "query"
@@ -308,6 +309,7 @@ func (p *Publisher) ingestLoop(ctx context.Context, events <-chan interceptor.Qu
 				Context:                    qe.Context,
 				PostReturnExplorationDepth: qe.PostReturnExplorationDepth,
 				QueryCorrelation:           qe.QueryCorrelation,
+				HostResponse:               qe.HostResponse,
 				Timestamp:                  qe.Timestamp.UTC().Format(time.RFC3339Nano),
 				ClientIP:                   qe.ClientIP,
 				Username:                   qe.Username,

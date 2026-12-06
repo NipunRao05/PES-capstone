@@ -1,0 +1,5 @@
+Task	Command
+Check container status	py -3.11 scripts/honeypot.py compose ps
+Follow recent logs	py -3.11 scripts/honeypot.py compose logs --tail 100 -f
+Stop the whole honeypot stack and keep its data	py -3.11 scripts/honeypot.py compose stop
+Start it again	py -3.11 scripts/honeypot.py compose up -d

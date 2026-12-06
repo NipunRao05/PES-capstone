@@ -45,6 +45,15 @@ class AuthoritativeStateTests(unittest.TestCase):
         self.assertIsNotNone(result)
         return result
 
+    def test_postgres_host_activity_counts_attempts_separately_from_simulation(self):
+        for status, success in (("simulated", True), ("unsupported", False), ("unavailable", False)):
+            raw = event(sql="copy output from program ?", success=success, authority="deception")
+            raw["host_operation"] = {"status": status}
+            self.store.apply_proxy_event(raw)
+        state = self.state()
+        self.assertEqual((state["postgres_host_requests"], state["postgres_host_simulated"]), (3, 1))
+        self.assertEqual(state["failed_query_count"], 2)
+
     def test_principal_context_is_explicit_and_ip_independent(self):
         first = event(session_id="return-1")
         first.update(deceptive_principal_id="DP-opaque", principal_origin="attacker_created_deceptive",
